@@ -42,7 +42,45 @@ def setup():
 	from frappe_microsoft365 import capabilities
 
 	create_event_custom_fields()
+	ensure_event_location_capacity()
 	capabilities.ensure_enabled_capabilities()
+
+
+def ensure_event_location_capacity():
+	"""Allow Outlook locations longer than Frappe's default 140 characters.
+
+	Respect existing administrator fieldtype and length customisations.
+	Keep the widened field on uninstall to avoid losing stored locations.
+	"""
+	from frappe.custom.doctype.property_setter.property_setter import make_property_setter
+
+	field = frappe.get_meta("Event").get_field("location")
+	if not field or field.fieldtype != "Data":
+		return
+
+	if frappe.db.exists(
+		"Property Setter",
+		{
+			"doc_type": "Event",
+			"field_name": "location",
+			"property": ["in", ["fieldtype", "length"]],
+		},
+	):
+		return
+
+	if field.length and int(field.length) > 140:
+		return
+
+	make_property_setter(
+		"Event",
+		"location",
+		"fieldtype",
+		"Small Text",
+		"Data",
+	)
+
+	frappe.clear_cache(doctype="Event")
+	frappe.db.updatedb("Event")
 
 
 def create_event_custom_fields(only_definitions=False):
