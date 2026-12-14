@@ -1104,11 +1104,27 @@ def _people_values(ev):
 	empty value here means "Graph did not carry this" just as readily as "nobody is
 	invited", and the payload does not distinguish the two.
 	"""
+	from frappe.utils import validate_email_address
+
 	organizer = ((ev.get("organizer") or {}).get("emailAddress") or {}).get("address") or ""
+	organizer = organizer.strip()
+	attendees = _attendee_summary(ev)
+
+	# Older Exchange appointments may carry legacy X.500 addresses.
+	# Preserve the original identifier without failing Email validation.
+	if organizer and (
+		len(organizer) > 254
+		or validate_email_address(organizer, throw=False) != organizer
+	):
+		attendees = "\n".join(
+			part for part in (f"Original organizer: {organizer}", attendees) if part
+		)
+		organizer = ""
+
 	my_response = ((ev.get("responseStatus") or {}).get("response") or "").strip()
 	return {
-		"custom_microsoft_organizer": organizer.strip(),
-		"custom_microsoft_attendees": _attendee_summary(ev),
+		"custom_microsoft_organizer": organizer,
+		"custom_microsoft_attendees": attendees,
 		"custom_microsoft_my_response": my_response if my_response in RESPONSE_STATUSES else "",
 	}
 
