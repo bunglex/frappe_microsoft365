@@ -657,41 +657,102 @@ def _pending_push_count(doc):
 
 # --- pull (Graph -> Frappe) ----------------------------------------------------------
 
-def _initial_delta_path(now=None):
+def _window_settings(doc=None):
+	"""Calendar-specific settings, retaining the upstream defaults."""
+	doc = doc or {}
+
+	return {
+		"mode": doc.get("sync_history_mode") or "Rolling",
+		"fixed_start": doc.get("sync_history_start"),
+		"past_days": cint(doc.get("sync_past_days")) or WINDOW_PAST_DAYS,
+		"future_days": cint(doc.get("sync_future_days")) or WINDOW_FUTURE_DAYS,
+		"renewal_days": cint(doc.get("sync_renewal_days")) or WINDOW_RESET_DAYS,
+	}
+
+
+def _window_start_from(now, doc=None):
+	"""Calculate the actual historical boundary of a new window."""
+	settings = _window_settings(doc)
+
+	if settings["mode"] == "Fixed Start Date":
+		if not settings["fixed_start"]:
+			frappe.throw(_("Historical Start Date is required."))
+		return get_datetime(settings["fixed_start"])
+
+	return add_to_date(now, days=-settings["past_days"])
+
+
+def _initial_delta_path(now=None, doc=None):
 	now = now or now_datetime()
-	start = _iso_utc(add_to_date(now, days=-WINDOW_PAST_DAYS))
-	end = _iso_utc(_window_end_from(now))
+	start = _iso_utc(_window_start_from(now, doc))
+	end = _iso_utc(_window_end_from(now, doc))
+
 	return (
 		f"/me/calendarView/delta?startDateTime={start}&endDateTime={end}"
 		f"&$select={EVENT_SELECT}"
 	)
 
 
-def _window_end_from(now):
-	"""Where a window initialised at ``now`` ends."""
-	return add_to_date(now, days=WINDOW_FUTURE_DAYS + WINDOW_RESET_DAYS)
+def _window_end_from(now, doc=None):
+	"""Where a newly initialised window ends."""
+	settings = _window_settings(doc)
+
+	return add_to_date(
+		now,
+		days=settings["future_days"] + settings["renewal_days"],
+	)
 
 
 def _window_start_of(window_end):
-	"""Where the window that ends at ``window_end`` started (its round's ``now`` minus the past)."""
-	return add_to_date(get_datetime(window_end), days=-(WINDOW_PAST_DAYS + WINDOW_FUTURE_DAYS + WINDOW_RESET_DAYS))
+	"""Historical boundary of a legacy window using upstream defaults."""
+	return add_to_date(
+		get_datetime(window_end),
+		days=-(WINDOW_PAST_DAYS + WINDOW_FUTURE_DAYS + WINDOW_RESET_DAYS),
+	)
 
 
-def _window_end_is_stale(window_end):
-	"""True once a delta window ending at ``window_end`` no longer covers the full look-ahead.
-
-	That is the schedule: a window starts WINDOW_RESET_DAYS longer than the look-ahead, so it is
-	renewed about once a month and an event up to WINDOW_FUTURE_DAYS ahead is always inside it.
-	A window from before 1.2.0 was sized to the look-ahead alone, so it is renewed on its first run.
-	"""
+def _window_end_is_stale(window_end, doc=None):
+	"""Whether the window still covers the configured future period."""
 	if not window_end:
 		return True
-	return get_datetime(window_end) < add_to_date(now_datetime(), days=WINDOW_FUTURE_DAYS)
+
+	settings = _window_settings(doc)
+
+	return get_datetime(window_end) < add_to_date(
+		now_datetime(),
+		days=settings["future_days"],
+	)
+
+
+def _window_config_signature(doc=None):
+	"""Stable signature of the effective window configuration."""
+	import json
+
+	settings = _window_settings(doc)
+
+	if settings["mode"] == "Rolling":
+		settings["fixed_start"] = None
+	else:
+		settings["fixed_start"] = str(settings["fixed_start"])
+		settings["past_days"] = None
+
+	return json.dumps(settings, sort_keys=True, separators=(",", ":"))
+
+
+def _window_config_matches(doc, stored):
+	"""Legacy tokens are compatible only with the original defaults."""
+	if not stored:
+		stored = _window_config_signature()
+
+	return stored == _window_config_signature(doc)
 
 
 def _delta_window_is_stale(doc):
-	"""True when the stored delta window is close to its end and must be re-initialised."""
-	return _window_end_is_stale(doc.delta_window_end)
+	"""Renew when coverage or configuration has changed."""
+	return (
+		not _window_config_matches(doc, doc.get("delta_window_config"))
+		or _window_end_is_stale(doc.delta_window_end, doc)
+	)
 
 
 def _has_resume_point_fields():
@@ -720,21 +781,56 @@ def _start_of_pull(doc):
 	if resume:
 		if resume_window_end:
 			# Carrying on with a first read. Only worth it while that window is still good.
-			if not _window_end_is_stale(resume_window_end):
+			if (
+				_window_config_matches(doc, doc.get("delta_next_window_config"))
+				and not _window_end_is_stale(resume_window_end, doc)
+			):
 				return resume, get_datetime(resume_window_end)
 		elif doc.delta_link and not _delta_window_is_stale(doc):
 			return resume, None
 
 	if doc.delta_link and not _delta_window_is_stale(doc):
 		return doc.delta_link, None
-	return _new_round()
+	return _new_round(doc)
 
 
-def _new_round():
+def _new_round(doc=None):
 	# The window end doubles as the round's key (see _mark_seen). Datetime columns keep the
 	# microseconds, so it round-trips exactly and two rounds a moment apart still differ.
 	now = now_datetime()
-	return _initial_delta_path(now), _window_end_from(now)
+	return _initial_delta_path(now, doc), _window_end_from(now, doc)
+
+
+def _round_window_start(doc, path, window_end):
+	"""Recover the actual start of a new or resumed full round."""
+	if not window_end:
+		return None
+
+	if path == doc.get("delta_next_link"):
+		stored = doc.get("delta_next_window_start")
+		if stored:
+			return get_datetime(stored)
+		return _window_start_of(window_end)
+
+	settings = _window_settings(doc)
+	round_now = add_to_date(
+		get_datetime(window_end),
+		days=-(settings["future_days"] + settings["renewal_days"]),
+	)
+	return _window_start_from(round_now, doc)
+
+
+def _window_state_fields(prefix, start, config):
+	"""Write additional state only on sites that have migrated."""
+	meta = frappe.get_meta("Microsoft Calendar")
+	values = {
+		f"{prefix}_window_start": start,
+		f"{prefix}_window_config": config,
+	}
+	return {
+		key: value for key, value in values.items()
+		if meta.has_field(key)
+	}
 
 
 def _pull(doc):
@@ -750,6 +846,8 @@ def _pull(doc):
 	ends by settling the mirrors it did not see: see _settle_unseen_mirrors.
 	"""
 	path, round_window_end = _start_of_pull(doc)
+	round_window_start = _round_window_start(doc, path, round_window_end)
+	round_config = _window_config_signature(doc)
 	# The watermark of the last completed round. A renewal reads the window afresh, and the
 	# changes still waiting behind this link — deletions above all — would otherwise be lost.
 	previous_link = doc.delta_link
@@ -761,7 +859,8 @@ def _pull(doc):
 		# point belongs to the round Graph has just refused, so it goes with it.
 		if path == previous_link:
 			previous_link = None
-		path, round_window_end = _new_round()
+		path, round_window_end = _new_round(doc)
+		round_window_start = _round_window_start(doc, path, round_window_end)
 		items, delta_link, next_link = graph.graph_delta(path, doc.name, headers=UTC_PREFER)
 
 	# One query per 500 events instead of one per event. Asking "do I already have this one?"
@@ -771,8 +870,10 @@ def _pull(doc):
 
 	frappe.flags.in_microsoft_sync = True
 	upserted = removed = 0
+	failed = []
 	try:
 		for ev in items:
+			frappe.db.savepoint("m365_pull_event")
 			try:
 				outcome = _upsert_event(doc, ev, existing_map)
 				if outcome == "deleted":
@@ -780,9 +881,17 @@ def _pull(doc):
 				elif outcome in ("created", "updated"):
 					upserted += 1
 			except Exception:
+				frappe.db.rollback(save_point="m365_pull_event")
+				failed.append(ev.get("id"))
 				frappe.log_error(title=f"MS event upsert failed: {ev.get('id')}")
 	finally:
 		frappe.flags.in_microsoft_sync = False
+
+	if failed:
+		raise MsGraphError(
+			_("Calendar import failed for {0} appointment(s). "
+			  "The synchronisation link has been retained for retry.").format(len(failed))
+		)
 
 	if round_window_end:
 		_mark_seen(items, round_window_end)
@@ -796,13 +905,19 @@ def _pull(doc):
 		if round_window_end:
 			# The whole window has just been read. First what the old link still had to say, then
 			# whatever Outlook no longer has that nothing said was deleted.
-			removed += _drain_previous_round(doc, previous_link)
-			removed += _settle_unseen_mirrors(doc, round_window_end)
+			removed += _drain_previous_round(doc, previous_link, round_window_end)
+			removed += _settle_unseen_mirrors(
+				doc, round_window_end, round_window_start
+			)
 		updates = {"delta_link": delta_link}
 		if round_window_end:
 			updates["delta_window_end"] = round_window_end
+			updates.update(_window_state_fields(
+				"delta", round_window_start, round_config
+			))
 		if resumable:
 			updates.update({"delta_next_link": None, "delta_next_window_end": None})
+			updates.update(_window_state_fields("delta_next", None, None))
 		frappe.db.set_value("Microsoft Calendar", doc.name, updates, update_modified=False)
 	elif next_link and resumable:
 		if next_link == path:
@@ -814,7 +929,13 @@ def _pull(doc):
 		frappe.db.set_value(
 			"Microsoft Calendar",
 			doc.name,
-			{"delta_next_link": next_link, "delta_next_window_end": round_window_end},
+			{
+				"delta_next_link": next_link,
+				"delta_next_window_end": round_window_end,
+				**_window_state_fields(
+					"delta_next", round_window_start, round_config
+				),
+			},
 			update_modified=False,
 		)
 		doc.flags.pull_unfinished = True
@@ -868,7 +989,7 @@ def _mark_seen(items, round_key):
 		)
 
 
-def _drain_previous_round(doc, link):
+def _drain_previous_round(doc, link, round_key=None):
 	"""Apply the deletions still waiting behind the link a renewal is about to replace.
 
 	Read only for its deletions: what still exists has just been read afresh with the new window.
@@ -885,6 +1006,26 @@ def _drain_previous_round(doc, link):
 
 	gone = [ev for ev in items if _is_removed(ev)]
 	existing_map = _existing_event_map(ev.get("id") for ev in gone)
+
+	if round_key and _has_event_field("custom_microsoft_seen_in_round"):
+		confirmed = frappe.get_all(
+			"Event",
+			filters={
+				"custom_microsoft_calendar": doc.name,
+				"custom_pulled_from_microsoft": 1,
+				"custom_microsoft_seen_in_round": round_key,
+			},
+			pluck="custom_microsoft_event_id",
+		)
+
+		confirmed = set(confirmed)
+
+		# The new full read takes precedence over old-window
+		# deletion notifications for appointments it confirmed.
+		gone = [
+			ev for ev in gone
+			if ev.get("id") not in confirmed
+		]
 	removed = 0
 	frappe.flags.in_microsoft_sync = True
 	try:
@@ -894,12 +1035,14 @@ def _drain_previous_round(doc, link):
 					removed += 1
 			except Exception:
 				frappe.log_error(title=f"MS event upsert failed: {ev.get('id')}")
+				if doc.get("sync_history_mode") == "Fixed Start Date":
+					raise
 	finally:
 		frappe.flags.in_microsoft_sync = False
 	return removed
 
 
-def _unseen_mirrors(calendar_name, round_key):
+def _unseen_mirrors(calendar_name, round_key, window_start=None):
 	"""Mirrors in the window of the full read ``round_key`` that the read did not return."""
 	return frappe.db.sql(
 		"""
@@ -914,7 +1057,7 @@ def _unseen_mirrors(calendar_name, round_key):
 		""",
 		{
 			"calendar": calendar_name,
-			"start": _window_start_of(round_key),
+			"start": window_start or _window_start_of(round_key),
 			"end": round_key,
 			"round": round_key,
 		},
@@ -922,7 +1065,7 @@ def _unseen_mirrors(calendar_name, round_key):
 	)
 
 
-def _settle_unseen_mirrors(doc, round_key):
+def _settle_unseen_mirrors(doc, round_key, window_start=None):
 	"""Mark the mirrors a full read of the window did not return as Missing From Outlook.
 
 	A full read lists everything Outlook has in the window, so a mirror it did not return is one
@@ -934,7 +1077,7 @@ def _settle_unseen_mirrors(doc, round_key):
 	if not (_has_event_field("custom_microsoft_seen_in_round") and _has_event_field("custom_microsoft_orphaned")):
 		return 0
 
-	names = _unseen_mirrors(doc.name, round_key)
+	names = _unseen_mirrors(doc.name, round_key, window_start)
 	if not names:
 		return 0
 
@@ -950,6 +1093,22 @@ def _settle_unseen_mirrors(doc, round_key):
 	frappe.flags.in_microsoft_sync = True
 	try:
 		for name in names:
+			if _has_event_field("custom_microsoft_pending_changes"):
+				pending = frappe.db.get_value(
+					"Event", name,
+					"custom_microsoft_pending_changes",
+				)
+
+				if pending:
+					frappe.db.set_value(
+						"Event",
+						name,
+						"custom_microsoft_pending_error",
+						"Appointment missing from Outlook during full reconciliation. Local edits retained.",
+						update_modified=False,
+					)
+					continue
+
 			# A savepoint each, so one Event that cannot go takes nothing else with it.
 			frappe.db.savepoint("m365_orphan")
 			try:
@@ -1177,6 +1336,61 @@ def _target_values(doc, ev, locally_originated):
 	return values
 
 
+def _protect_pending_imported_edits(event, values):
+	"""Do not overwrite local appointment changes waiting to be sent."""
+	if not event.get("custom_pulled_from_microsoft"):
+		return values
+
+	pending = _pending_imported_changes(event)
+
+	if not pending:
+		return values
+
+	values = dict(values)
+
+	if "subject" in pending:
+		values.pop("subject", None)
+
+	if "location" in pending:
+		values.pop("location", None)
+
+	if any(key in pending for key in ("start", "end", "isAllDay")):
+		for field in ("starts_on", "ends_on", "all_day"):
+			values.pop(field, None)
+
+	return values
+
+
+def _verify_fixed_window_removal(doc, ev):
+	"""Distinguish actual deletions from events moved outside the window."""
+	if doc.get("sync_history_mode") != "Fixed Start Date":
+		return ev
+
+	if not ev.get("@removed") or ev.get("isCancelled"):
+		return ev
+
+	ms_id = ev.get("id")
+	if not ms_id:
+		return ev
+
+	try:
+		remote = graph.graph_request(
+			"GET",
+			f"/me/events/{ms_id}",
+			doc.name,
+			headers=UTC_PREFER,
+		)
+	except graph.MsGraphNotFound:
+		return ev
+
+	if not remote or remote.get("id") != ms_id:
+		raise MsGraphError(
+			_("Could not verify the removed Outlook appointment.")
+		)
+
+	return remote
+
+
 def _upsert_event(doc, ev, existing_map=None):
 	"""Create/update/delete the Frappe mirror of one Microsoft event.
 
@@ -1203,8 +1417,32 @@ def _upsert_event(doc, ev, existing_map=None):
 		# either direction, so Outlook's changes — a deletion included — are not applied to it.
 		return "skipped"
 
+	if existing and _is_removed(ev):
+		ev = _verify_fixed_window_removal(doc, ev)
+
 	if _is_removed(ev):
 		if existing:
+			if _has_event_field("custom_microsoft_pending_changes"):
+				pending = frappe.db.get_value(
+					"Event", existing,
+					"custom_microsoft_pending_changes",
+				)
+
+				if pending:
+					frappe.db.set_value(
+						"Event",
+						existing,
+						{
+							"custom_microsoft_orphaned": 1,
+							"custom_microsoft_pending_error": (
+								"Outlook reported this appointment removed "
+								"while local edits were pending."
+							),
+						},
+						update_modified=False,
+					)
+					return "skipped"
+
 			if not series_id and _has_event_field("custom_microsoft_series_master_id"):
 				# A removal carries no seriesMasterId; a mirrored exception remembers its series.
 				series_id = frappe.db.get_value("Event", existing, "custom_microsoft_series_master_id")
@@ -1261,12 +1499,24 @@ def _upsert_event(doc, ev, existing_map=None):
 		locally_originated = False
 
 	values = _target_values(doc, ev, locally_originated)
+
+	if _has_event_field("custom_microsoft_is_organizer"):
+		if ev.get("isOrganizer") is True:
+			values["custom_microsoft_is_organizer"] = "Yes"
+		elif ev.get("isOrganizer") is False:
+			values["custom_microsoft_is_organizer"] = "No"
+		elif not existing:
+			values["custom_microsoft_is_organizer"] = ""
+
 	if existing and event.get("custom_microsoft_orphaned"):
 		# Outlook has just said something about it, so it is not missing after all.
 		values["custom_microsoft_orphaned"] = 0
 	# Read before the save moves it: an Event edited in Frappe since the last sync has changes
 	# of its own still to send.
 	edited_locally = locally_originated and _edited_since(event, doc.last_sync)
+	if existing and not locally_originated:
+		values = _protect_pending_imported_edits(event, values)
+
 	changed = _apply(event, values)
 	if not existing:
 		changed = True
@@ -1498,6 +1748,182 @@ def _apply(doc, values):
 
 # --- push (Frappe -> Graph) ----------------------------------------------------------
 
+def _patch_imported_event(calendar, event):
+	"""Send only explicitly captured changes to an existing Outlook appointment."""
+	if not calendar.get("sync_edit_imported_events"):
+		return False
+
+	if not calendar.enabled or not calendar.authorized:
+		return False
+
+	if not calendar.push_to_microsoft_calendar:
+		return False
+
+	if not event.get("custom_pulled_from_microsoft"):
+		return False
+
+	if not event.get("custom_sync_with_microsoft_calendar"):
+		return False
+
+	if event.custom_microsoft_calendar != calendar.name:
+		return False
+
+	if not _is_owners_calendar(event.owner, calendar.name):
+		return False
+
+	if not event.get("custom_microsoft_event_id"):
+		return False
+
+	if event.get("custom_microsoft_orphaned"):
+		return False
+
+	pending = _pending_imported_changes(event)
+
+	if not pending:
+		return False
+
+	allowed = {"subject", "location", "start", "end", "isAllDay"}
+
+	if not set(pending).issubset(allowed):
+		frappe.throw(_("Unsupported pending appointment properties."))
+
+	path = f"/me/events/{event.custom_microsoft_event_id}"
+
+	remote = graph.graph_request(
+		"GET", path, calendar.name,
+		headers=UTC_PREFER,
+	)
+
+	if remote.get("isOrganizer") is not True:
+		frappe.throw(_("You are not the organiser of this Outlook appointment."))
+
+	if remote.get("isCancelled"):
+		frappe.throw(_("This Outlook appointment has been cancelled."))
+
+	if remote.get("seriesMasterId") or remote.get("type") != "singleInstance":
+		frappe.throw(_("Editing imported recurring appointments is not supported."))
+
+	etag = remote.get("@odata.etag")
+
+	if not etag:
+		frappe.throw(_("Microsoft did not provide an event version for a safe update."))
+
+	graph.graph_request(
+		"PATCH",
+		path,
+		calendar.name,
+		json=pending,
+		headers={"If-Match": etag},
+	)
+
+	return True
+
+
+def _pending_imported_filters(doc):
+	return {
+		"custom_microsoft_calendar": doc.name,
+		"custom_pulled_from_microsoft": 1,
+		"custom_sync_with_microsoft_calendar": 1,
+		"custom_microsoft_event_id": ["is", "set"],
+		"custom_microsoft_pending_changes": ["is", "set"],
+		"custom_microsoft_orphaned": 0,
+		"owner": doc.user,
+	}
+
+
+def _acknowledge_imported_edit(event, sent):
+	"""Clear only the pending properties that were successfully sent."""
+	rows = frappe.db.sql(
+		"""
+		select custom_microsoft_pending_changes,
+		       custom_microsoft_event_id,
+		       custom_microsoft_calendar
+		from `tabEvent`
+		where name = %s
+		for update
+		""",
+		(event.name,),
+		as_dict=True,
+	)
+
+	if not rows:
+		return
+
+	row = rows[0]
+
+	if row.custom_microsoft_event_id != event.custom_microsoft_event_id:
+		return
+
+	if row.custom_microsoft_calendar != event.custom_microsoft_calendar:
+		return
+
+	current = json.loads(row.custom_microsoft_pending_changes or "{}")
+
+	for key, value in sent.items():
+		if current.get(key) == value:
+			current.pop(key, None)
+
+	frappe.db.set_value(
+		"Event",
+		event.name,
+		{
+			"custom_microsoft_pending_changes": (
+				json.dumps(current, sort_keys=True) if current else None
+			),
+			"custom_microsoft_pending_error": "",
+		},
+		update_modified=False,
+	)
+
+
+def _push_pending_imported_events(doc):
+	"""Retry durable imported appointment edits independently of last_sync."""
+	if not doc.get("sync_edit_imported_events"):
+		return 0
+
+	if not _has_event_field("custom_microsoft_pending_changes"):
+		return 0
+
+	count = 0
+
+	names = frappe.get_all(
+		"Event",
+		filters=_pending_imported_filters(doc),
+		pluck="name",
+	)
+
+	for name in names:
+		try:
+			event = frappe.get_doc("Event", name)
+			pending = _pending_imported_changes(event)
+
+			if pending and _patch_imported_event(doc, event):
+				_acknowledge_imported_edit(event, pending)
+				count += 1
+
+		except MsGraphThrottled as exc:
+			doc.flags.push_warning = str(exc)
+			break
+
+		except Exception as exc:
+			if frappe.db.exists("Event", name):
+				frappe.db.set_value(
+					"Event",
+					name,
+					"custom_microsoft_pending_error",
+					str(exc)[:500],
+					update_modified=False,
+				)
+
+			frappe.log_error(
+				title=f"MS imported appointment patch failed: {name}"
+			)
+
+		frappe.db.commit()
+
+	return count
+
+
 def _push_filters(doc):
 	"""The Events this calendar sends to Microsoft: its own user's, and nobody else's.
 
@@ -1581,6 +2007,9 @@ def _push(doc):
 
 	if throttled:
 		doc.flags.push_warning = str(throttled)
+	else:
+		count += _push_pending_imported_events(doc)
+
 	return count
 
 
@@ -2094,6 +2523,99 @@ def _is_owners_calendar(owner, calendar_name):
 
 # --- doc_events (single Frappe Event lifecycle -> Graph) -----------------------------
 
+def _imported_edit_changes(before, event):
+	"""Only capture explicitly changed, supported appointment properties."""
+	old = _event_to_graph_body(before)
+	new = _event_to_graph_body(event)
+
+	changes = {}
+
+	if old["subject"] != new["subject"]:
+		changes["subject"] = new["subject"]
+
+	if old.get("location") != new.get("location"):
+		changes["location"] = new.get("location") or {"displayName": ""}
+
+	if any(old.get(key) != new.get(key) for key in ("start", "end", "isAllDay")):
+		changes.update({
+			"start": new["start"],
+			"end": new["end"],
+			"isAllDay": bool(new.get("isAllDay")),
+		})
+
+	return changes
+
+
+def _pending_imported_changes(event):
+	raw = event.get("custom_microsoft_pending_changes")
+	if not raw:
+		return {}
+
+	value = json.loads(raw)
+	if not isinstance(value, dict):
+		frappe.throw(_("Invalid pending Microsoft calendar changes."))
+
+	return value
+
+
+def _capture_imported_edit(doc):
+	"""Persist local edits in the same transaction as the Event save."""
+	if not doc.get("custom_pulled_from_microsoft"):
+		return
+	if not doc.get("custom_sync_with_microsoft_calendar"):
+		return
+	if not _has_event_field("custom_microsoft_pending_changes"):
+		return
+
+	before = doc.get_doc_before_save()
+	if not before:
+		return
+
+	changes = _imported_edit_changes(before, doc)
+	if not changes:
+		return
+
+	calendar_name = doc.get("custom_microsoft_calendar")
+	if not calendar_name:
+		return
+
+	cal = frappe.get_cached_doc("Microsoft Calendar", calendar_name)
+
+	if not cal.get("sync_edit_imported_events"):
+		return
+	if not cal.push_to_microsoft_calendar:
+		return
+
+	if before.custom_microsoft_calendar != calendar_name:
+		frappe.throw(_("An imported appointment cannot be moved to another Microsoft calendar."))
+
+	if not _is_owners_calendar(_event_owner(doc), calendar_name):
+		frappe.throw(_("This is not your Microsoft calendar."), frappe.PermissionError)
+
+	if frappe.session.user != _event_owner(doc):
+		frappe.throw(_("Only the appointment owner may send imported edits to Outlook."), frappe.PermissionError)
+
+	if doc.get("custom_microsoft_is_organizer") != "Yes":
+		frappe.throw(_("Outlook has not confirmed that you organise this appointment."))
+
+	if doc.get("custom_microsoft_series_master_id") or doc.repeat_this_event:
+		frappe.throw(_("Editing imported recurring appointments is not yet supported."))
+
+	if not doc.get("custom_microsoft_event_id"):
+		frappe.throw(_("The original Microsoft event ID is missing."))
+
+	if doc.get("custom_microsoft_orphaned"):
+		frappe.throw(_("This appointment is marked as missing from Outlook."))
+
+	pending = _pending_imported_changes(doc)
+	pending.update(changes)
+
+	doc.custom_microsoft_pending_changes = json.dumps(
+		pending, sort_keys=True
+	)
+	doc.custom_microsoft_pending_error = ""
+
+
 def event_validate(doc, method=None):
 	"""Refuse a time range Microsoft will reject, while the person can still fix it.
 
@@ -2115,6 +2637,7 @@ def event_validate(doc, method=None):
 		return
 
 	_validate_calendar_owner(doc)
+	_capture_imported_edit(doc)
 
 	if not doc.starts_on or not doc.ends_on:
 		return
@@ -2131,6 +2654,9 @@ def event_validate(doc, method=None):
 #: Event fields only the sync writes. The form shows them read-only, but Frappe does not enforce
 #: read_only on a save, and a form opened before the sync filled them in sends them back empty.
 EVENT_SERVER_MANAGED_FIELDS = (
+	"custom_microsoft_is_organizer",
+	"custom_microsoft_pending_changes",
+	"custom_microsoft_pending_error",
 	"custom_microsoft_event_id",
 	"custom_pulled_from_microsoft",
 	"custom_teams_join_url",

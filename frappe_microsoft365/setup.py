@@ -342,6 +342,34 @@ def create_event_custom_fields(only_definitions=False):
 				"length": 768,
 			},
 			{
+				"fieldname": "custom_microsoft_is_organizer",
+				"fieldtype": "Select",
+				"label": "Microsoft Is Organizer",
+				"options": "\nYes\nNo",
+				"insert_after": "custom_microsoft_sync_state",
+				"read_only": 1,
+				"hidden": 1,
+				"no_copy": 1,
+			},
+			{
+				"fieldname": "custom_microsoft_pending_changes",
+				"fieldtype": "Long Text",
+				"label": "Microsoft Pending Changes",
+				"insert_after": "custom_microsoft_is_organizer",
+				"read_only": 1,
+				"hidden": 1,
+				"no_copy": 1,
+			},
+			{
+				"fieldname": "custom_microsoft_pending_error",
+				"fieldtype": "Small Text",
+				"label": "Microsoft Pending Error",
+				"insert_after": "custom_microsoft_pending_changes",
+				"read_only": 1,
+				"no_copy": 1,
+				"depends_on": "eval:doc.custom_microsoft_pending_error",
+			},
+			{
 				# What Outlook was last sent, or last showed, for each property the push writes —
 				# fingerprints, plus the attendee addresses. A push sends only what differs from
 				# it, so an attendee or an agenda changed in Outlook is not overwritten by an

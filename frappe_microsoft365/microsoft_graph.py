@@ -1033,7 +1033,7 @@ def graph_request(
 	if resp.status_code >= 400:
 		detail = _safe_error(resp)
 		_release(resp)
-		exc = {404: MsGraphNotFound, 409: MsGraphConflict}.get(resp.status_code, MsGraphError)
+		exc = {404: MsGraphNotFound, 409: MsGraphConflict, 412: MsGraphConflict}.get(resp.status_code, MsGraphError)
 		frappe.throw(f"Microsoft Graph {method} {path} failed ({resp.status_code}): {detail}", exc)
 
 	if raw or stream:

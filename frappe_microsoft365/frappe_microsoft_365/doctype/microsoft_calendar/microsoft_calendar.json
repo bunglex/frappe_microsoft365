@@ -27,6 +27,7 @@
   "sync_section",
   "pull_from_microsoft_calendar",
   "push_to_microsoft_calendar",
+  "sync_edit_imported_events",
   "fetch_artifacts_automatically",
   "column_break_sync",
   "last_sync",
@@ -35,7 +36,18 @@
   "delta_link",
   "delta_window_end",
   "delta_next_link",
-  "delta_next_window_end"
+  "delta_next_window_end",
+  "sync_window_section",
+  "sync_history_mode",
+  "sync_history_start",
+  "sync_past_days",
+  "sync_window_column",
+  "sync_future_days",
+  "sync_renewal_days",
+  "delta_window_start",
+  "delta_next_window_start",
+  "delta_window_config",
+  "delta_next_window_config"
  ],
  "fields": [
   {
@@ -245,6 +257,91 @@
    "hidden": 1,
    "no_copy": 1,
    "description": "The window end of an unfinished first read, applied when it completes. Set by the sync only."
+  },
+  {
+   "fieldname": "sync_window_section",
+   "fieldtype": "Section Break",
+   "label": "Synchronisation Window",
+   "collapsible": 1
+  },
+  {
+   "fieldname": "sync_history_mode",
+   "fieldtype": "Select",
+   "label": "Historical Sync Mode",
+   "options": "Rolling\nFixed Start Date",
+   "default": "Rolling",
+   "reqd": 1
+  },
+  {
+   "fieldname": "sync_history_start",
+   "fieldtype": "Date",
+   "label": "Historical Start Date",
+   "depends_on": "eval:doc.sync_history_mode == 'Fixed Start Date'",
+   "mandatory_depends_on": "eval:doc.sync_history_mode == 'Fixed Start Date'",
+   "description": "Appointments from this date remain within the sync window."
+  },
+  {
+   "fieldname": "sync_past_days",
+   "fieldtype": "Int",
+   "label": "Historical Days",
+   "default": "30",
+   "depends_on": "eval:doc.sync_history_mode != 'Fixed Start Date'"
+  },
+  {
+   "fieldname": "sync_window_column",
+   "fieldtype": "Column Break"
+  },
+  {
+   "fieldname": "sync_future_days",
+   "fieldtype": "Int",
+   "label": "Future Days",
+   "default": "180"
+  },
+  {
+   "fieldname": "sync_renewal_days",
+   "fieldtype": "Int",
+   "label": "Window Renewal Days",
+   "default": "30"
+  },
+  {
+   "fieldname": "delta_window_start",
+   "fieldtype": "Datetime",
+   "label": "Delta Window Start",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "delta_next_window_start",
+   "fieldtype": "Datetime",
+   "label": "Delta Resume Window Start",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "delta_window_config",
+   "fieldtype": "Small Text",
+   "label": "Delta Window Configuration",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "delta_next_window_config",
+   "fieldtype": "Small Text",
+   "label": "Delta Resume Configuration",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1
+  },
+  {
+   "fieldname": "sync_edit_imported_events",
+   "fieldtype": "Check",
+   "label": "Allow Editing Imported Events",
+   "default": "0",
+   "depends_on": "eval:doc.push_to_microsoft_calendar",
+   "description": "Allow supported local changes to existing Outlook appointments to be sent back to Microsoft. Meeting updates may notify attendees."
   }
  ],
  "index_web_pages_for_search": 0,

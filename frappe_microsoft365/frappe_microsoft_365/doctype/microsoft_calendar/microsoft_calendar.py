@@ -21,8 +21,12 @@ OAUTH_STATE_TTL_MINUTES = 15
 SERVER_MANAGED_FIELDS = (
 	"delta_link",
 	"delta_window_end",
+	"delta_window_start",
+	"delta_window_config",
 	"delta_next_link",
 	"delta_next_window_end",
+	"delta_next_window_start",
+	"delta_next_window_config",
 	# Written by the OAuth callback and the token refresh. The doctor trusts authorized_scopes
 	# to say what a token can do, and the account id is how a re-authorisation tells whether it
 	# is still the same mailbox, so neither may be typed in.
@@ -37,8 +41,12 @@ SERVER_MANAGED_FIELDS = (
 ACCOUNT_SYNC_STATE = {
 	"delta_link": "",
 	"delta_window_end": None,
+	"delta_window_start": None,
+	"delta_window_config": None,
 	"delta_next_link": None,
 	"delta_next_window_end": None,
+	"delta_next_window_start": None,
+	"delta_next_window_config": None,
 	"ms_calendar_id": "",
 	"ms_calendar_name": "",
 	# Push catches up edits made "since the last sync"; with another mailbox there has been none.
@@ -54,6 +62,45 @@ class MicrosoftCalendar(Document):
 
 	def validate(self):
 		self._keep_server_managed_fields()
+		self._validate_sync_window()
+
+	def _validate_sync_window(self):
+		from frappe.utils import cint, getdate, today
+
+		if not frappe.get_meta(self.doctype).has_field("sync_history_mode"):
+			return
+
+		mode = self.get("sync_history_mode") or "Rolling"
+
+		if mode not in ("Rolling", "Fixed Start Date"):
+			frappe.throw(_("Invalid historical sync mode."))
+
+		self.sync_history_mode = mode
+
+		for field, default in (
+			("sync_past_days", 30),
+			("sync_future_days", 180),
+			("sync_renewal_days", 30),
+		):
+			value = self.get(field)
+			if value is None:
+				value = default
+
+			if cint(value) <= 0:
+				frappe.throw(
+					_("{0} must be greater than zero.").format(
+						frappe.get_meta(self.doctype).get_field(field).label
+					)
+				)
+
+			self.set(field, cint(value))
+
+		if mode == "Fixed Start Date":
+			if not self.sync_history_start:
+				frappe.throw(_("Historical Start Date is required."))
+
+			if getdate(self.sync_history_start) > getdate(today()):
+				frappe.throw(_("Historical Start Date cannot be in the future."))
 
 	def _keep_server_managed_fields(self):
 		"""Put the sync state back to what is stored, whatever the save carried.
@@ -298,8 +345,8 @@ def _unlink_events_of_previous_account(calendar_name):
 	link is dropped and the tick taken off: the meetings stay in the old mailbox, the Frappe
 	Events stay as they are, and ticking one again sends it to the new account on purpose.
 
-	Events pulled from the old mailbox are left untouched: a pull never pushes them back, and
-	the new account's pull cannot match their ids, so they are inert history.
+	Events pulled from the old mailbox are detached and unticked.
+	Their original Microsoft IDs and pending edits are retained as historical data.
 	"""
 	filters = {
 		"custom_microsoft_calendar": calendar_name,
@@ -316,6 +363,41 @@ def _unlink_events_of_previous_account(calendar_name):
 			{"custom_microsoft_event_id": None, "custom_sync_with_microsoft_calendar": 0},
 			update_modified=False,
 		)
+	# Imported events also become detached history when a
+	# connection changes to a different Microsoft mailbox.
+	mirrors = frappe.get_all(
+		"Event",
+		filters={
+			"custom_microsoft_calendar": calendar_name,
+			"custom_pulled_from_microsoft": 1,
+		},
+		pluck="name",
+	)
+
+	meta = frappe.get_meta("Event")
+
+	for event_name in mirrors:
+		updates = {
+			"custom_sync_with_microsoft_calendar": 0,
+			"custom_microsoft_calendar": None,
+		}
+
+		if meta.has_field("custom_microsoft_is_organizer"):
+			updates["custom_microsoft_is_organizer"] = ""
+
+		if meta.has_field("custom_microsoft_pending_error"):
+			updates["custom_microsoft_pending_error"] = (
+				"Original Microsoft mailbox disconnected. "
+				"Pending edits will not be transmitted."
+			)
+
+		frappe.db.set_value(
+			"Event",
+			event_name,
+			updates,
+			update_modified=False,
+		)
+
 	return len(names)
 
 
@@ -375,7 +457,11 @@ def disconnect(calendar_name: str):
 		"oauth_state": "", "oauth_state_expiry": None,
 		"delta_link": "", "delta_window_end": None, "last_error": "",
 		**_resume_point_cleared(),
-		**_only_existing({"authorization_error": ""}),
+		**_only_existing({
+			"authorization_error": "",
+			"delta_window_start": None,
+			"delta_window_config": None,
+		}),
 	})
 	# Tokens are also held in a request-local cache to keep a paging run from re-reading and
 	# re-decrypting them on every call. Wiping the row without wiping that cache would leave a
@@ -390,7 +476,12 @@ def _resume_point_cleared():
 	meta = frappe.get_meta("Microsoft Calendar")
 	return {
 		fieldname: None
-		for fieldname in ("delta_next_link", "delta_next_window_end")
+		for fieldname in (
+			"delta_next_link",
+			"delta_next_window_end",
+			"delta_next_window_start",
+			"delta_next_window_config",
+		)
 		if meta.has_field(fieldname)
 	}
 
