@@ -371,3 +371,24 @@ class TestImportedEditing(SyncTestCase):
             )
 
         request.assert_not_called()
+
+    def test_imported_event_cannot_change_calendar(self):
+        self.event.custom_microsoft_calendar = None
+
+        with self.assertRaises(frappe.ValidationError):
+            self.event.save(ignore_permissions=True)
+
+    def test_unticking_does_not_allow_calendar_change(self):
+        self.event.custom_sync_with_microsoft_calendar = 0
+        self.event.custom_microsoft_calendar = None
+
+        with self.assertRaises(frappe.ValidationError):
+            self.event.save(ignore_permissions=True)
+
+    def test_imported_deletion_never_queues_remote_delete(self):
+        with patch.object(
+            sync, "_queue_or_do_it_after_commit"
+        ) as queued:
+            sync.event_on_trash(self.event)
+
+        queued.assert_not_called()

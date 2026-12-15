@@ -2571,6 +2571,10 @@ def _capture_imported_edit(doc):
 	if not before:
 		return
 
+	if before.get("custom_pulled_from_microsoft"):
+		if before.get("custom_microsoft_calendar") != doc.get("custom_microsoft_calendar"):
+			frappe.throw(_("An imported appointment cannot be moved to another Microsoft calendar."))
+
 	changes = _imported_edit_changes(before, doc)
 	if not changes:
 		return
@@ -2633,6 +2637,16 @@ def event_validate(doc, method=None):
 	if frappe.flags.in_microsoft_sync:
 		return
 	_keep_server_managed_fields(doc)
+
+	before = doc.get_doc_before_save()
+
+	if before and before.get("custom_pulled_from_microsoft"):
+		if before.get("custom_microsoft_calendar") != doc.get("custom_microsoft_calendar"):
+			frappe.throw(_("An imported appointment cannot be moved to another Microsoft calendar."))
+
+		if not before.get("custom_microsoft_calendar") and doc.get("custom_sync_with_microsoft_calendar"):
+			frappe.throw(_("A detached historical appointment cannot be reconnected to Microsoft."))
+
 	if not getattr(doc, "custom_sync_with_microsoft_calendar", 0):
 		return
 
@@ -2939,6 +2953,13 @@ def patch_event_in_graph(event_name):
 def event_on_trash(doc, method=None):
 	"""Queue the removal of the mirrored Microsoft event. Best-effort, never blocks the delete."""
 	if frappe.flags.in_microsoft_sync:
+		return
+
+	# Imported appointments must be deleted in Outlook itself.
+	if doc.get("custom_pulled_from_microsoft"):
+		return
+
+	if not doc.get("custom_sync_with_microsoft_calendar"):
 		return
 	ms_id = getattr(doc, "custom_microsoft_event_id", None)
 	cal_name = getattr(doc, "custom_microsoft_calendar", None)
