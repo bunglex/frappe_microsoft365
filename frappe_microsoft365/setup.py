@@ -42,8 +42,50 @@ def setup():
 	from frappe_microsoft365 import capabilities
 
 	create_event_custom_fields()
+	ensure_event_id_collation()
 	ensure_event_location_capacity()
 	capabilities.ensure_enabled_capabilities()
+
+
+def ensure_event_id_collation():
+	"""Microsoft Graph identifiers are case-sensitive.
+
+	Preserve the Data field definitions and indexes, but ensure
+	MariaDB compares event and series identifiers case-sensitively.
+	Reapply after migrations if the schema has been changed.
+	"""
+	if frappe.db.db_type != "mariadb":
+		return
+
+	for fieldname in (
+		"custom_microsoft_event_id",
+		"custom_microsoft_series_master_id",
+	):
+		columns = frappe.db.sql(
+			"SHOW FULL COLUMNS FROM `tabEvent` LIKE %s",
+			(fieldname,),
+			as_dict=True,
+		)
+
+		if not columns:
+			continue
+
+		column = columns[0]
+
+		if column.get("Collation") == "utf8mb4_bin":
+			continue
+
+		if column.get("Type").lower() != "varchar(768)":
+			frappe.throw(
+				f"Unexpected Microsoft identifier column type: {fieldname}"
+			)
+
+		frappe.db.sql(
+			f"ALTER TABLE `tabEvent` "
+			f"MODIFY COLUMN `{fieldname}` VARCHAR(768) "
+			f"CHARACTER SET utf8mb4 COLLATE utf8mb4_bin "
+			f"NULL DEFAULT NULL"
+		)
 
 
 def ensure_event_location_capacity():

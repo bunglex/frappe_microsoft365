@@ -392,3 +392,44 @@ class TestImportedEditing(SyncTestCase):
             sync.event_on_trash(self.event)
 
         queued.assert_not_called()
+
+    def test_case_sensitive_event_identifiers(self):
+        upper_id = self.ms_id + "-ABC"
+        lower_id = self.ms_id + "-abc"
+
+        upper = dict(self.remote)
+        upper.update(id=upper_id, subject="Uppercase appointment")
+
+        lower = dict(self.remote)
+        lower.update(id=lower_id, subject="Lowercase appointment")
+
+        previous = frappe.flags.in_microsoft_sync
+        frappe.flags.in_microsoft_sync = True
+
+        try:
+            sync._upsert_event(self.calendar, upper)
+            sync._upsert_event(self.calendar, lower)
+
+            first = self._event_for(upper_id)
+            second = self._event_for(lower_id)
+
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(second)
+            self.assertNotEqual(first.name, second.name)
+
+            upper["subject"] = "Updated uppercase appointment"
+
+            sync._upsert_event(self.calendar, upper)
+
+            first.reload()
+            second.reload()
+
+            self.assertEqual(
+                first.subject, "Updated uppercase appointment"
+            )
+            self.assertEqual(
+                second.subject, "Lowercase appointment"
+            )
+
+        finally:
+            frappe.flags.in_microsoft_sync = previous
