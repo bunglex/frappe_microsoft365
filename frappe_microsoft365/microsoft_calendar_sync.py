@@ -1748,6 +1748,81 @@ def _apply(doc, values):
 
 # --- push (Frappe -> Graph) ----------------------------------------------------------
 
+IMPORTED_EDIT_GROUPS = (
+	("subject",),
+	("location",),
+	("start", "end", "isAllDay"),
+)
+
+
+def _normalise_imported_properties(body, keys):
+	"""Compare appointment properties using their Frappe representations."""
+	result = {}
+
+	if "subject" in keys:
+		result["subject"] = body.get("subject") or "(No subject)"
+
+	if "location" in keys:
+		result["location"] = (
+			(body.get("location") or {}).get("displayName") or ""
+		)
+
+	if "start" in keys:
+		start, end = _ms_times(body)
+
+		if not start or not end:
+			frappe.throw(_("Cannot safely compare Outlook appointment times."))
+
+		result.update({
+			"start": get_datetime(start).isoformat(),
+			"end": get_datetime(end).isoformat(),
+			"isAllDay": bool(body.get("isAllDay")),
+		})
+
+	return result
+
+
+def _imported_patch_body(pending, base, remote):
+	"""Three-way comparison; never silently overwrite competing changes."""
+	if not set(pending).issubset(base):
+		frappe.throw(_("Pending Outlook edits have no verified original values."))
+
+	body = {}
+	conflicts = []
+
+	for keys in IMPORTED_EDIT_GROUPS:
+		if not any(key in pending for key in keys):
+			continue
+
+		if not all(key in pending and key in base for key in keys):
+			frappe.throw(_("Incomplete pending appointment property group."))
+
+		original = _normalise_imported_properties(base, keys)
+		wanted = _normalise_imported_properties(pending, keys)
+		current = _normalise_imported_properties(remote, keys)
+
+		if current == wanted:
+			continue
+
+		if current != original:
+			conflicts.append(
+				"appointment times" if "start" in keys else keys[0]
+			)
+			continue
+
+		body.update({key: pending[key] for key in keys})
+
+	if conflicts:
+		frappe.throw(
+			_("Outlook edit conflict: {0}. Local changes retained; "
+			  "review both versions before synchronising.").format(
+				", ".join(conflicts)
+			)
+		)
+
+	return body
+
+
 def _patch_imported_event(calendar, event):
 	"""Send only explicitly captured changes to an existing Outlook appointment."""
 	if not calendar.get("sync_edit_imported_events"):
@@ -1808,13 +1883,19 @@ def _patch_imported_event(calendar, event):
 	if not etag:
 		frappe.throw(_("Microsoft did not provide an event version for a safe update."))
 
-	graph.graph_request(
-		"PATCH",
-		path,
-		calendar.name,
-		json=pending,
-		headers={"If-Match": etag},
-	)
+	base = _pending_imported_base(event)
+	body = _imported_patch_body(pending, base, remote)
+
+	# An identical remote edit, or a previously successful PATCH
+	# whose acknowledgement was interrupted, needs no second write.
+	if body:
+		graph.graph_request(
+			"PATCH",
+			path,
+			calendar.name,
+			json=body,
+			headers={"If-Match": etag},
+		)
 
 	return True
 
@@ -1836,6 +1917,7 @@ def _acknowledge_imported_edit(event, sent):
 	rows = frappe.db.sql(
 		"""
 		select custom_microsoft_pending_changes,
+			       custom_microsoft_pending_base,
 		       custom_microsoft_event_id,
 		       custom_microsoft_calendar
 		from `tabEvent`
@@ -1858,10 +1940,22 @@ def _acknowledge_imported_edit(event, sent):
 		return
 
 	current = json.loads(row.custom_microsoft_pending_changes or "{}")
+	base = json.loads(row.custom_microsoft_pending_base or "{}")
 
-	for key, value in sent.items():
-		if current.get(key) == value:
-			current.pop(key, None)
+	for keys in IMPORTED_EDIT_GROUPS:
+		if not all(key in sent for key in keys):
+			continue
+
+		if all(current.get(key) == sent[key] for key in keys):
+			for key in keys:
+				current.pop(key, None)
+				base.pop(key, None)
+
+		elif all(key in current for key in keys):
+			# A newer local edit remains pending. The acknowledged
+			# values are now its original Outlook values.
+			for key in keys:
+				base[key] = sent[key]
 
 	frappe.db.set_value(
 		"Event",
@@ -1869,6 +1963,9 @@ def _acknowledge_imported_edit(event, sent):
 		{
 			"custom_microsoft_pending_changes": (
 				json.dumps(current, sort_keys=True) if current else None
+			),
+			"custom_microsoft_pending_base": (
+				json.dumps(base, sort_keys=True) if current else None
 			),
 			"custom_microsoft_pending_error": "",
 		},
@@ -2558,6 +2655,32 @@ def _pending_imported_changes(event):
 	return value
 
 
+def _pending_imported_base(event):
+	"""Original property values retained until a pending edit is acknowledged."""
+	raw = event.get("custom_microsoft_pending_base")
+	if not raw:
+		return {}
+
+	value = json.loads(raw)
+	if not isinstance(value, dict):
+		frappe.throw(_("Invalid pending Microsoft calendar baseline."))
+
+	return value
+
+
+def _imported_edit_base(event):
+	"""Supported properties using the existing Graph conversion rules."""
+	body = _event_to_graph_body(event)
+
+	return {
+		"subject": body["subject"],
+		"location": body.get("location") or {"displayName": ""},
+		"start": body["start"],
+		"end": body["end"],
+		"isAllDay": bool(body.get("isAllDay")),
+	}
+
+
 def _capture_imported_edit(doc):
 	"""Persist local edits in the same transaction as the Event save."""
 	if not doc.get("custom_pulled_from_microsoft"):
@@ -2612,7 +2735,23 @@ def _capture_imported_edit(doc):
 		frappe.throw(_("This appointment is marked as missing from Outlook."))
 
 	pending = _pending_imported_changes(doc)
+	base = _pending_imported_base(doc)
+	original = _imported_edit_base(before)
+
+	# Never invent a baseline for legacy pending edits.
+	if not set(pending).issubset(base):
+		frappe.throw(_("Existing pending edits have no verified baseline."))
+
+	# Preserve the first original value across repeated local saves.
+	for key in changes:
+		if key not in pending:
+			base[key] = original[key]
+
 	pending.update(changes)
+
+	doc.custom_microsoft_pending_base = json.dumps(
+		base, sort_keys=True
+	)
 
 	doc.custom_microsoft_pending_changes = json.dumps(
 		pending, sort_keys=True
@@ -2670,6 +2809,7 @@ def event_validate(doc, method=None):
 EVENT_SERVER_MANAGED_FIELDS = (
 	"custom_microsoft_is_organizer",
 	"custom_microsoft_pending_changes",
+	"custom_microsoft_pending_base",
 	"custom_microsoft_pending_error",
 	"custom_microsoft_event_id",
 	"custom_pulled_from_microsoft",
@@ -3242,3 +3382,289 @@ def give_linked_events_to_calendar_user(calendar_name: str, apply: int = 0):
 		)
 	return {"user": user, "count": len(events), "changed": [row.name for row in events]}
 
+
+
+@frappe.whitelist(methods=["POST"])
+def review_imported_edit(event_name):
+	"""Return an owner-checked comparison of pending Outlook edits."""
+	return _review_imported_edit(event_name)
+
+
+def _review_imported_edit(event_name, include_remote=False, remote=None):
+	event = frappe.get_doc("Event", event_name)
+	event.check_permission("write")
+
+	if event.owner != frappe.session.user:
+		frappe.throw(_("Only the appointment owner may review pending edits."),
+			frappe.PermissionError)
+
+	if not event.get("custom_pulled_from_microsoft"):
+		frappe.throw(_("This is not an imported Outlook appointment."))
+
+	if not event.get("custom_sync_with_microsoft_calendar"):
+		frappe.throw(_("This appointment is not synchronised."))
+
+	if event.get("custom_microsoft_orphaned"):
+		frappe.throw(_("This appointment is missing from Outlook."))
+
+	calendar_name = event.get("custom_microsoft_calendar")
+
+	if not _is_owners_calendar(event.owner, calendar_name):
+		frappe.throw(_("This is not your Microsoft calendar."),
+			frappe.PermissionError)
+
+	calendar = frappe.get_doc("Microsoft Calendar", calendar_name)
+
+	if not calendar.enabled or not calendar.authorized:
+		frappe.throw(_("The Microsoft calendar is not connected."))
+
+	pending = _pending_imported_changes(event)
+	base = _pending_imported_base(event)
+
+	if not pending:
+		frappe.throw(_("There are no pending Outlook changes."))
+
+	if not set(pending).issubset(base):
+		frappe.throw(_("Pending changes have no verified original values."))
+
+	ms_id = event.get("custom_microsoft_event_id")
+
+	if not ms_id:
+		frappe.throw(_("The original Microsoft event ID is missing."))
+
+	if remote is None:
+		remote = graph.graph_request(
+			"GET",
+			f"/me/events/{ms_id}",
+			calendar_name,
+			headers=UTC_PREFER,
+		)
+
+	if remote.get("isOrganizer") is not True:
+		frappe.throw(_("You are not the organiser of this appointment."))
+
+	if remote.get("isCancelled"):
+		frappe.throw(_("This Outlook appointment has been cancelled."))
+
+	if remote.get("seriesMasterId") or remote.get("type") != "singleInstance":
+		frappe.throw(_("Recurring appointment editing is not supported."))
+
+	etag = remote.get("@odata.etag")
+
+	if not etag:
+		frappe.throw(_("Microsoft did not provide an appointment version."))
+
+	groups = []
+
+	for keys in IMPORTED_EDIT_GROUPS:
+		if not any(key in pending for key in keys):
+			continue
+
+		if not all(key in pending and key in base for key in keys):
+			frappe.throw(_("Incomplete pending appointment property group."))
+
+		original = _normalise_imported_properties(base, keys)
+		local = _normalise_imported_properties(pending, keys)
+		outlook = _normalise_imported_properties(remote, keys)
+
+		if outlook == local:
+			state = "identical"
+		elif outlook == original:
+			state = "local_only"
+		else:
+			state = "conflict"
+
+		groups.append({
+			"property": "times" if "start" in keys else keys[0],
+			"original": original,
+			"frappe": local,
+			"outlook": outlook,
+			"state": state,
+		})
+
+	result = {
+		"event": event.name,
+		"etag": etag,
+		"modified": str(event.modified),
+		"groups": groups,
+		"revision": hashlib.sha256(
+			json.dumps({
+				"calendar": calendar_name,
+				"event_id": ms_id,
+				"pending": pending,
+				"base": base,
+				"etag": etag,
+			}, sort_keys=True).encode()
+		).hexdigest(),
+	}
+
+	if include_remote:
+		return result, remote
+
+	return result
+
+
+@frappe.whitelist(methods=["POST"])
+def resolve_imported_edit(event_name, revision, choices):
+	"""Resolve reviewed conflicts without bypassing conditional Graph writes."""
+	from frappe.utils.file_lock import LockTimeoutError
+
+	if isinstance(choices, str):
+		choices = json.loads(choices)
+
+	if not isinstance(choices, dict) or not choices:
+		frappe.throw(_("No conflict resolution choices supplied."))
+
+	event = frappe.get_doc("Event", event_name)
+	event.check_permission("write")
+
+	if event.owner != frappe.session.user:
+		frappe.throw(_("Only the appointment owner may resolve conflicts."),
+			frappe.PermissionError)
+
+	calendar_name = event.get("custom_microsoft_calendar")
+
+	if not _is_owners_calendar(event.owner, calendar_name):
+		frappe.throw(_("This is not your Microsoft calendar."),
+			frappe.PermissionError)
+
+	# Start a fresh transaction before acquiring the calendar lock,
+	# rather than reading from an earlier MariaDB snapshot.
+	frappe.db.rollback()
+
+	try:
+		with _calendar_lock(calendar_name):
+			try:
+				# Graph authentication may commit the transaction.
+				# Complete all network activity before taking the row lock.
+				review, remote = _review_imported_edit(
+					event_name, include_remote=True
+				)
+
+				if review["revision"] != revision:
+					frappe.throw(_("The appointment changed during review. Review it again."))
+
+				# Discard the read snapshot before locking the current Event.
+				frappe.db.rollback()
+
+				result = _resolve_imported_edit_locked(
+					event_name, calendar_name, revision, choices,
+					remote=remote,
+				)
+				frappe.db.commit()
+				return result
+			except Exception:
+				frappe.db.rollback()
+				raise
+
+	except LockTimeoutError:
+		frappe.throw(_("Calendar synchronisation is running. Please try again."))
+
+
+def _resolve_imported_edit_locked(event_name, calendar_name, revision, choices, remote=None):
+	"""Apply an explicit choice while holding the calendar and Event locks."""
+	if remote is None:
+		initial_review, remote = _review_imported_edit(
+			event_name, include_remote=True
+		)
+
+	row = frappe.db.get_value(
+		"Event",
+		event_name,
+		["name", "custom_microsoft_calendar"],
+		as_dict=True,
+		for_update=True,
+	)
+
+	if not row or row.custom_microsoft_calendar != calendar_name:
+		frappe.throw(_("The appointment link has changed. Review it again."))
+
+	# Recheck permissions, linkage and pending values under the row lock.
+	# Reuse the fetched Graph response: no network request or token refresh.
+	review, remote = _review_imported_edit(
+		event_name, include_remote=True, remote=remote
+	)
+
+	if review["revision"] != revision:
+		frappe.throw(_("The appointment changed during review. Review it again."))
+
+	event = frappe.get_doc("Event", event_name)
+	calendar = frappe.get_doc("Microsoft Calendar", calendar_name)
+
+	pending = _pending_imported_changes(event)
+	base = _pending_imported_base(event)
+
+	conflicts = {
+		group["property"]
+		for group in review["groups"]
+		if group["state"] == "conflict"
+	}
+
+	if set(choices) != conflicts:
+		frappe.throw(_("Choose a version for every conflicting property."))
+
+	if any(choice not in ("frappe", "outlook") for choice in choices.values()):
+		frappe.throw(_("Invalid conflict resolution choice."))
+
+	values = {}
+
+	for keys in IMPORTED_EDIT_GROUPS:
+		group = "times" if "start" in keys else keys[0]
+
+		if group not in choices:
+			continue
+
+		if choices[group] == "frappe":
+			if not calendar.push_to_microsoft_calendar:
+				frappe.throw(_("Outbound synchronisation is disabled."))
+
+			if not calendar.get("sync_edit_imported_events"):
+				frappe.throw(_("Imported appointment editing is disabled."))
+
+			# Approve only the remote values just reviewed.
+			# Any subsequent competing change will conflict again.
+			for key in keys:
+				base[key] = remote.get(key)
+
+		else:
+			# Accept Outlook's version for this property only.
+			if group == "subject":
+				values["subject"] = remote.get("subject") or "(No subject)"
+
+			elif group == "location":
+				values["location"] = (
+					(remote.get("location") or {}).get("displayName") or ""
+				)
+
+			else:
+				start, end = _ms_times(remote)
+
+				if not start or not end:
+					frappe.throw(_("Cannot safely restore appointment times."))
+
+				values.update({
+					"starts_on": start,
+					"ends_on": end,
+					"all_day": int(bool(remote.get("isAllDay"))),
+				})
+
+			for key in keys:
+				pending.pop(key, None)
+				base.pop(key, None)
+
+	values.update({
+		"custom_microsoft_pending_changes": (
+			json.dumps(pending, sort_keys=True) if pending else None
+		),
+		"custom_microsoft_pending_base": (
+			json.dumps(base, sort_keys=True) if pending else None
+		),
+		"custom_microsoft_pending_error": "",
+	})
+
+	frappe.db.set_value("Event", event_name, values)
+
+	return {
+		"resolved": True,
+		"pending": bool(pending),
+	}

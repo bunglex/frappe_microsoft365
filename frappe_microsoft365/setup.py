@@ -403,6 +403,15 @@ def create_event_custom_fields(only_definitions=False):
 				"no_copy": 1,
 			},
 			{
+				"fieldname": "custom_microsoft_pending_base",
+				"fieldtype": "Long Text",
+				"label": "Microsoft Pending Base",
+				"insert_after": "custom_microsoft_pending_changes",
+				"read_only": 1,
+				"hidden": 1,
+				"no_copy": 1,
+			},
+			{
 				"fieldname": "custom_microsoft_pending_error",
 				"fieldtype": "Small Text",
 				"label": "Microsoft Pending Error",

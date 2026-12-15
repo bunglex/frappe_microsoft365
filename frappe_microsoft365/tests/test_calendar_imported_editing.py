@@ -433,3 +433,427 @@ class TestImportedEditing(SyncTestCase):
 
         finally:
             frappe.flags.in_microsoft_sync = previous
+
+    def test_original_baseline_is_captured(self):
+        self._rename("Local title")
+
+        self.assertEqual(
+            json.loads(self.event.custom_microsoft_pending_base),
+            {"subject": "Original appointment"},
+        )
+
+    def test_repeated_edits_preserve_original_baseline(self):
+        self._rename("First title")
+        self._rename("Second title")
+
+        self.assertEqual(
+            json.loads(self.event.custom_microsoft_pending_base),
+            {"subject": "Original appointment"},
+        )
+
+    def test_competing_title_change_blocks_patch(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote)
+        remote["subject"] = "Different Outlook title"
+
+        with patch.object(
+            graph, "graph_request", return_value=remote
+        ) as request:
+            with self.assertRaises(frappe.ValidationError):
+                sync._patch_imported_event(
+                    self.calendar, self.event
+                )
+
+        self.assertEqual(request.call_count, 1)
+
+        self.event.reload()
+        self.assertEqual(self.event.subject, "Local title")
+        self.assertTrue(self.event.custom_microsoft_pending_changes)
+
+    def test_independent_remote_location_change_is_preserved(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote)
+        remote["location"] = {"displayName": "New Outlook location"}
+
+        with patch.object(
+            graph, "graph_request", side_effect=[remote, {}]
+        ) as request:
+            self.assertTrue(
+                sync._patch_imported_event(
+                    self.calendar, self.event
+                )
+            )
+
+        self.assertEqual(
+            request.call_args_list[1].kwargs["json"],
+            {"subject": "Local title"},
+        )
+
+    def test_identical_remote_edit_requires_no_patch(self):
+        self._rename("Identical title")
+
+        remote = dict(self.remote)
+        remote["subject"] = "Identical title"
+
+        with patch.object(
+            graph, "graph_request", return_value=remote
+        ) as request:
+            self.assertTrue(
+                sync._patch_imported_event(
+                    self.calendar, self.event
+                )
+            )
+
+        self.assertEqual(request.call_count, 1)
+
+    def test_acknowledgement_clears_baseline(self):
+        self._rename("Local title")
+
+        sync._acknowledge_imported_edit(
+            self.event, {"subject": "Local title"}
+        )
+
+        self.event.reload()
+
+        self.assertFalse(self.event.custom_microsoft_pending_changes)
+        self.assertFalse(self.event.custom_microsoft_pending_base)
+
+    def test_newer_edit_advances_acknowledged_baseline(self):
+        self._rename("First title")
+        self._rename("Second title")
+
+        sync._acknowledge_imported_edit(
+            self.event, {"subject": "First title"}
+        )
+
+        self.event.reload()
+
+        self.assertEqual(
+            json.loads(self.event.custom_microsoft_pending_base),
+            {"subject": "First title"},
+        )
+
+        self.assertEqual(
+            json.loads(self.event.custom_microsoft_pending_changes),
+            {"subject": "Second title"},
+        )
+
+    def test_missing_baseline_blocks_unsafe_patch(self):
+        self._rename("Local title")
+
+        self.event.custom_microsoft_pending_base = None
+
+        with patch.object(
+            graph, "graph_request", return_value=self.remote
+        ) as request:
+            with self.assertRaises(frappe.ValidationError):
+                sync._patch_imported_event(
+                    self.calendar, self.event
+                )
+
+        self.assertEqual(request.call_count, 1)
+
+    def test_equivalent_datetime_formats(self):
+        original = dict(self.remote)
+
+        equivalent = dict(original)
+        equivalent["start"] = {
+            "dateTime": "2026-09-15T09:00:00",
+            "timeZone": "UTC",
+        }
+        equivalent["end"] = {
+            "dateTime": "2026-09-15T09:30:00",
+            "timeZone": "UTC",
+        }
+
+        keys = ("start", "end", "isAllDay")
+
+        self.assertEqual(
+            sync._normalise_imported_properties(original, keys),
+            sync._normalise_imported_properties(equivalent, keys),
+        )
+
+    def test_location_metadata_does_not_create_false_conflict(self):
+        original = {
+            "location": {"displayName": "Room 1"}
+        }
+
+        remote = {
+            "location": {
+                "displayName": "Room 1",
+                "locationType": "default",
+                "uniqueId": "Room 1",
+            }
+        }
+
+        self.assertEqual(
+            sync._normalise_imported_properties(
+                original, ("location",)
+            ),
+            sync._normalise_imported_properties(
+                remote, ("location",)
+            ),
+        )
+
+    def test_review_displays_all_three_versions(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote, subject="Outlook title")
+
+        with patch.object(graph, "graph_request", return_value=remote):
+            review = sync.review_imported_edit(self.event.name)
+
+        group = review["groups"][0]
+
+        self.assertEqual(group["state"], "conflict")
+        self.assertEqual(group["original"]["subject"], "Original appointment")
+        self.assertEqual(group["frappe"]["subject"], "Local title")
+        self.assertEqual(group["outlook"]["subject"], "Outlook title")
+        self.assertTrue(review["revision"])
+
+    def test_resolution_keep_outlook(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote, subject="Outlook title")
+
+        with patch.object(graph, "graph_request", return_value=remote) as request:
+            review = sync.review_imported_edit(self.event.name)
+
+            result = sync._resolve_imported_edit_locked(
+                self.event.name,
+                CALENDAR,
+                review["revision"],
+                {"subject": "outlook"},
+            )
+
+        self.event.reload()
+
+        self.assertTrue(result["resolved"])
+        self.assertFalse(result["pending"])
+        self.assertEqual(self.event.subject, "Outlook title")
+        self.assertFalse(self.event.custom_microsoft_pending_changes)
+        self.assertFalse(self.event.custom_microsoft_pending_base)
+
+        self.assertTrue(
+            all(call.args[0] == "GET" for call in request.call_args_list)
+        )
+
+    def test_resolution_keep_frappe(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote, subject="Outlook title")
+
+        with patch.object(graph, "graph_request", return_value=remote):
+            review = sync.review_imported_edit(self.event.name)
+
+            result = sync._resolve_imported_edit_locked(
+                self.event.name,
+                CALENDAR,
+                review["revision"],
+                {"subject": "frappe"},
+            )
+
+        self.event.reload()
+
+        self.assertTrue(result["resolved"])
+        self.assertTrue(result["pending"])
+
+        self.assertEqual(
+            json.loads(self.event.custom_microsoft_pending_base),
+            {"subject": "Outlook title"},
+        )
+
+        self.assertEqual(
+            json.loads(self.event.custom_microsoft_pending_changes),
+            {"subject": "Local title"},
+        )
+
+        with patch.object(
+            graph, "graph_request", side_effect=[remote, {}]
+        ) as request:
+            self.assertTrue(
+                sync._patch_imported_event(self.calendar, self.event)
+            )
+
+        self.assertEqual(
+            request.call_args_list[1].kwargs["json"],
+            {"subject": "Local title"},
+        )
+
+    def test_resolution_rejects_new_remote_version(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote, subject="Outlook title")
+
+        with patch.object(graph, "graph_request", return_value=remote):
+            review = sync.review_imported_edit(self.event.name)
+
+        remote["@odata.etag"] = 'W/"new-version"'
+        remote["subject"] = "Another Outlook title"
+
+        with patch.object(graph, "graph_request", return_value=remote):
+            with self.assertRaises(frappe.ValidationError):
+                sync._resolve_imported_edit_locked(
+                    self.event.name,
+                    CALENDAR,
+                    review["revision"],
+                    {"subject": "outlook"},
+                )
+
+        self.event.reload()
+        self.assertEqual(self.event.subject, "Local title")
+
+    def test_resolution_rejects_new_local_edit(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote, subject="Outlook title")
+
+        with patch.object(graph, "graph_request", return_value=remote):
+            review = sync.review_imported_edit(self.event.name)
+
+            self._rename("Newer local title")
+
+            with self.assertRaises(frappe.ValidationError):
+                sync._resolve_imported_edit_locked(
+                    self.event.name,
+                    CALENDAR,
+                    review["revision"],
+                    {"subject": "outlook"},
+                )
+
+        self.event.reload()
+        self.assertEqual(self.event.subject, "Newer local title")
+
+    def test_resolution_preserves_independent_pending_location(self):
+        self._rename("Local title")
+
+        self.event.location = "New local location"
+        self.event.save(ignore_permissions=True)
+        self.event.reload()
+
+        remote = dict(self.remote, subject="Outlook title")
+
+        with patch.object(graph, "graph_request", return_value=remote):
+            review = sync.review_imported_edit(self.event.name)
+
+            sync._resolve_imported_edit_locked(
+                self.event.name,
+                CALENDAR,
+                review["revision"],
+                {"subject": "outlook"},
+            )
+
+        self.event.reload()
+
+        self.assertEqual(self.event.subject, "Outlook title")
+        self.assertEqual(self.event.location, "New local location")
+
+        self.assertEqual(
+            json.loads(self.event.custom_microsoft_pending_changes),
+            {"location": {"displayName": "New local location"}},
+        )
+
+    def test_review_rejects_non_owner(self):
+        self._rename("Local title")
+
+        previous = frappe.session.user
+
+        try:
+            frappe.set_user("Guest")
+
+            with patch.object(graph, "graph_request") as request:
+                with self.assertRaises(frappe.PermissionError):
+                    sync.review_imported_edit(self.event.name)
+
+            request.assert_not_called()
+
+        finally:
+            frappe.set_user(previous)
+
+    def test_resolution_rejects_invalid_choice(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote, subject="Outlook title")
+
+        with patch.object(graph, "graph_request", return_value=remote):
+            review = sync.review_imported_edit(self.event.name)
+
+            with self.assertRaises(frappe.ValidationError):
+                sync._resolve_imported_edit_locked(
+                    self.event.name,
+                    CALENDAR,
+                    review["revision"],
+                    {"subject": "invalid"},
+                )
+
+    def test_resolution_graph_request_precedes_row_lock(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote, subject="Outlook title")
+
+        with patch.object(graph, "graph_request", return_value=remote):
+            review = sync.review_imported_edit(self.event.name)
+
+        operations = []
+        original_get_value = frappe.db.get_value
+
+        def tracked_get_value(*args, **kwargs):
+            if (
+                args
+                and args[0] == "Event"
+                and kwargs.get("for_update")
+            ):
+                operations.append("row_lock")
+
+            return original_get_value(*args, **kwargs)
+
+        def tracked_graph(*args, **kwargs):
+            operations.append("graph")
+            self.assertNotIn("row_lock", operations)
+            return remote
+
+        with (
+            patch.object(
+                frappe.db, "get_value",
+                side_effect=tracked_get_value,
+            ),
+            patch.object(
+                graph, "graph_request",
+                side_effect=tracked_graph,
+            ),
+        ):
+            result = sync._resolve_imported_edit_locked(
+                self.event.name,
+                CALENDAR,
+                review["revision"],
+                {"subject": "outlook"},
+            )
+
+        self.assertTrue(result["resolved"])
+        self.assertEqual(operations, ["graph", "row_lock"])
+
+    def test_locked_resolution_reuses_remote_response(self):
+        self._rename("Local title")
+
+        remote = dict(self.remote, subject="Outlook title")
+
+        with patch.object(graph, "graph_request", return_value=remote):
+            review = sync.review_imported_edit(self.event.name)
+
+        with patch.object(graph, "graph_request") as request:
+            result = sync._resolve_imported_edit_locked(
+                self.event.name,
+                CALENDAR,
+                review["revision"],
+                {"subject": "outlook"},
+                remote=remote,
+            )
+
+        request.assert_not_called()
+        self.assertTrue(result["resolved"])
+
+        self.event.reload()
+        self.assertEqual(self.event.subject, "Outlook title")
+        self.assertFalse(self.event.custom_microsoft_pending_changes)

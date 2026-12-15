@@ -90,6 +90,19 @@ frappe.ui.form.on("Event", {
 			frappe_microsoft365.add_artifact_buttons(frm);
 		}
 
+		if (
+			frm.doc.custom_pulled_from_microsoft &&
+			frm.doc.custom_sync_with_microsoft_calendar &&
+			frm.doc.custom_microsoft_pending_changes &&
+			frm.doc.owner === frappe.session.user
+		) {
+			frm.add_custom_button(
+				__("Review Outlook Changes"),
+				() => frappe_microsoft365.review_imported_edit(frm),
+				__("Microsoft")
+			);
+		}
+
 		if (!frappe_microsoft365.is_microsoft_invitee(frm.doc)) return;
 
 		const group = __("Microsoft");
@@ -293,6 +306,140 @@ frappe_microsoft365.fetch_artifacts = function (frm) {
 				indicator: landed ? "green" : "orange",
 			});
 			frm.reload_doc();
+		},
+	});
+};
+
+
+frappe_microsoft365.review_imported_edit = function (frm) {
+	if (frm.is_dirty()) {
+		frappe.msgprint(__("Save your appointment before reviewing Outlook changes."));
+		return;
+	}
+
+	const api = "frappe_microsoft365.microsoft_calendar_sync.";
+
+	frappe.call({
+		method: api + "review_imported_edit",
+		args: { event_name: frm.doc.name },
+		freeze: true,
+		freeze_message: __("Checking Outlook…"),
+
+		callback: (r) => {
+			const review = r.message;
+			if (!review) return;
+
+			const fields = [];
+			const conflicts = [];
+			const esc = frappe.utils.escape_html;
+
+			const labels = {
+				subject: __("Subject"),
+				location: __("Location"),
+				times: __("Appointment times"),
+			};
+
+			const states = {
+				conflict: __("Conflicting changes"),
+				identical: __("Both versions agree"),
+				local_only: __("Local change awaiting synchronisation"),
+			};
+
+			const format = (value) =>
+				Object.entries(value || {})
+					.map(([key, val]) =>
+						esc(String(key)) + ": " +
+						esc(val === "" ? __("Empty") : String(val))
+					)
+					.join("<br>");
+
+			for (const group of review.groups || []) {
+				fields.push({
+					fieldtype: "HTML",
+					fieldname: "comparison_" + group.property,
+					options:
+						'<div class="border rounded p-3 mb-3">' +
+						"<h5>" + esc(labels[group.property] || group.property) + "</h5>" +
+						"<p><strong>" + esc(states[group.state] || group.state) + "</strong></p>" +
+						"<p><strong>" + esc(__("Original")) + "</strong><br>" +
+						format(group.original) + "</p>" +
+						"<p><strong>" + esc(__("Frappe")) + "</strong><br>" +
+						format(group.frappe) + "</p>" +
+						"<p><strong>" + esc(__("Outlook")) + "</strong><br>" +
+						format(group.outlook) + "</p></div>",
+				});
+
+				if (group.state === "conflict") {
+					conflicts.push(group.property);
+
+					fields.push({
+						fieldtype: "Select",
+						fieldname: "choice_" + group.property,
+						label: __("Which version should be kept?"),
+						options: [
+							"",
+							{ value: "frappe", label: __("Keep Frappe version") },
+							{ value: "outlook", label: __("Keep Outlook version") },
+						],
+						reqd: 1,
+					});
+				}
+			}
+
+			const dialog = new frappe.ui.Dialog({
+				title: __("Review Outlook Changes"),
+				size: "large",
+				fields: fields,
+				primary_action_label: conflicts.length
+					? __("Apply Resolution")
+					: __("Close"),
+
+				primary_action: (values) => {
+					if (!conflicts.length) {
+						dialog.hide();
+						return;
+					}
+
+					if (frm.is_dirty()) {
+						frappe.msgprint(__("The form has changed. Save and review again."));
+						return;
+					}
+
+					const choices = {};
+
+					for (const property of conflicts) {
+						choices[property] = values["choice_" + property];
+					}
+
+					frappe.call({
+						method: api + "resolve_imported_edit",
+						args: {
+							event_name: review.event,
+							revision: review.revision,
+							choices: JSON.stringify(choices),
+						},
+						freeze: true,
+						freeze_message: __("Applying resolution…"),
+
+						callback: (res) => {
+							if (!(res.message || {}).resolved) return;
+
+							dialog.hide();
+
+							frappe.show_alert({
+								message: res.message.pending
+									? __("Resolution saved. Remaining edits await synchronisation.")
+									: __("Outlook conflict resolved."),
+								indicator: "green",
+							});
+
+							frm.reload_doc();
+						},
+					});
+				},
+			});
+
+			dialog.show();
 		},
 	});
 };
