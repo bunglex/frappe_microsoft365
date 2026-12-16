@@ -60,6 +60,7 @@ Everything is guarded so an unconfigured / unauthorized site never raises on sch
 import hashlib
 import json
 import time
+from urllib.parse import quote
 
 import frappe
 from frappe import _
@@ -687,10 +688,7 @@ def _initial_delta_path(now=None, doc=None):
 	start = _iso_utc(_window_start_from(now, doc))
 	end = _iso_utc(_window_end_from(now, doc))
 
-	return (
-		f"/me/calendarView/delta?startDateTime={start}&endDateTime={end}"
-		f"&$select={EVENT_SELECT}"
-	)
+	return f"/me/calendarView/delta?startDateTime={start}&endDateTime={end}"
 
 
 def _window_end_from(now, doc=None):
@@ -836,7 +834,7 @@ def _window_state_fields(prefix, start, config):
 def _pull(doc):
 	"""Pull changes from Microsoft into Frappe. Returns (upserted, deleted).
 
-	Reads at most graph.MAX_PAGES pages per run. When that is not enough the round is left
+	Reads a bounded number of pages per run. When that is not enough the round is left
 	unfinished: the link to the next page is stored as the resume point and the next run
 	carries on from it, so a large calendar catches up over a few runs instead of re-reading
 	the same first pages forever. ``doc.flags.pull_unfinished`` tells the caller this happened.
@@ -851,9 +849,13 @@ def _pull(doc):
 	# The watermark of the last completed round. A renewal reads the window afresh, and the
 	# changes still waiting behind this link — deletions above all — would otherwise be lost.
 	previous_link = doc.delta_link
+	# Each of the 50 items per page may need a GET. Keep retries bounded on
+	# migrated sites that can resume, including when a stale token restarts a read.
+	resumable = _has_resume_point_fields()
+	page_limit = min(4, graph.MAX_PAGES) if resumable else graph.MAX_PAGES
 
 	try:
-		items, delta_link, next_link = graph.graph_delta(path, doc.name, headers=UTC_PREFER)
+		items, delta_link, next_link = graph.graph_delta(path, doc.name, headers=UTC_PREFER, max_pages=page_limit)
 	except MsGraphResyncRequired:
 		# Token expired or the mailbox was moved: start the window again from scratch. A resume
 		# point belongs to the round Graph has just refused, so it goes with it.
@@ -861,7 +863,7 @@ def _pull(doc):
 			previous_link = None
 		path, round_window_end = _new_round(doc)
 		round_window_start = _round_window_start(doc, path, round_window_end)
-		items, delta_link, next_link = graph.graph_delta(path, doc.name, headers=UTC_PREFER)
+		items, delta_link, next_link = graph.graph_delta(path, doc.name, headers=UTC_PREFER, max_pages=page_limit)
 
 	# One query per 500 events instead of one per event. Asking "do I already have this one?"
 	# separately for every incoming event meant 500 round trips for a 500-event page, all of
@@ -872,10 +874,11 @@ def _pull(doc):
 	upserted = removed = 0
 	failed = []
 	try:
-		for ev in items:
+		for index, ev in enumerate(items):
+			ev = items[index] = _prepare_event(doc, ev, existing_map)
 			frappe.db.savepoint("m365_pull_event")
 			try:
-				outcome = _upsert_event(doc, ev, existing_map)
+				outcome = _upsert_event(doc, ev, existing_map, prepared=True)
 				if outcome == "deleted":
 					removed += 1
 				elif outcome in ("created", "updated"):
@@ -895,8 +898,6 @@ def _pull(doc):
 
 	if round_window_end:
 		_mark_seen(items, round_window_end)
-
-	resumable = _has_resume_point_fields()
 
 	# Only store the new watermark once every page of the round was consumed without raising.
 	# Until then the old deltaLink stays exactly as it was: a round that never finishes repeats
@@ -1001,6 +1002,8 @@ def _drain_previous_round(doc, link, round_key=None):
 		return 0
 	try:
 		items, _delta, _next = graph.graph_delta(link, doc.name, headers=UTC_PREFER)
+	except (MsGraphThrottled, graph.MsGraphAuthorizationLost):
+		raise
 	except MsGraphError:
 		return 0
 
@@ -1029,9 +1032,10 @@ def _drain_previous_round(doc, link, round_key=None):
 	removed = 0
 	frappe.flags.in_microsoft_sync = True
 	try:
-		for ev in gone:
+		for index, ev in enumerate(gone):
+			ev = gone[index] = _prepare_event(doc, ev, existing_map)
 			try:
-				if _upsert_event(doc, ev, existing_map) == "deleted":
+				if _upsert_event(doc, ev, existing_map, prepared=True) == "deleted":
 					removed += 1
 			except Exception:
 				frappe.log_error(title=f"MS event upsert failed: {ev.get('id')}")
@@ -1039,6 +1043,10 @@ def _drain_previous_round(doc, link, round_key=None):
 					raise
 	finally:
 		frappe.flags.in_microsoft_sync = False
+	# A fixed-window tombstone may have resolved to a live appointment.
+	# Protect that confirmed mirror from the immediately following orphan sweep.
+	if round_key:
+		_mark_seen(gone, round_key)
 	return removed
 
 
@@ -1309,8 +1317,8 @@ def _target_values(doc, ev, locally_originated):
 		values["ends_on"] = ends_on
 
 	location = (ev.get("location") or {}).get("displayName")
-	if location is not None:
-		values["location"] = location
+	if "location" in ev:
+		values["location"] = location or ""
 
 	# A meeting organised in Outlook keeps its join link when it lands in Frappe.
 	join_url = (ev.get("onlineMeeting") or {}).get("joinUrl")
@@ -1322,16 +1330,19 @@ def _target_values(doc, ev, locally_originated):
 
 	# bodyPreview is a truncated plain-text preview. Writing it onto an Event that
 	# originated in Frappe would destroy the real description, so mirrors only.
-	if not locally_originated:
+	if not locally_originated and "bodyPreview" in ev:
 		values["description"] = ev.get("bodyPreview") or ""
 
-	# The same origin rule covers the invitation fields. On a mirror, empty means empty and
-	# the field is cleared; on an Event that originated in Frappe, empty far more likely
-	# means Graph did not carry the property, and blanking would throw away what the user
-	# can plainly see in Outlook.
-	for field, value in _people_values(ev).items():
-		if value or not locally_originated:
-			values[field] = value
+	# Even a direct GET may omit invitation fields. Only an explicit value
+	# can clear one, and local events retain their existing origin rule.
+	people = _people_values(ev)
+	for key, field in (
+		("organizer", "custom_microsoft_organizer"),
+		("attendees", "custom_microsoft_attendees"),
+		("responseStatus", "custom_microsoft_my_response"),
+	):
+		if key in ev and (people[field] or not locally_originated):
+			values[field] = people[field]
 
 	return values
 
@@ -1361,54 +1372,94 @@ def _protect_pending_imported_edits(event, values):
 	return values
 
 
-def _verify_fixed_window_removal(doc, ev):
-	"""Distinguish actual deletions from events moved outside the window."""
-	if doc.get("sync_history_mode") != "Fixed Start Date":
-		return ev
+# These fields drive destructive assignments, time conversion or invitation permissions.
+# Optional links only ever populate values and need not trigger another request.
+_IMPORT_FIELDS = frozenset({
+	"subject", "bodyPreview", "location", "start", "end", "isAllDay", "isCancelled",
+	"type", "isOrganizer", "organizer", "attendees", "responseStatus",
+})
 
-	if not ev.get("@removed") or ev.get("isCancelled"):
-		return ev
 
-	ms_id = ev.get("id")
-	if not ms_id:
-		return ev
+def _usable_details(ev):
+	return (
+		{"subject", "type", "isAllDay", "start", "end"}.issubset(ev)
+		and ev["type"] in ("singleInstance", "occurrence", "exception")
+		and (ev["type"] == "singleInstance" or bool(ev.get("seriesMasterId")))
+		and isinstance(ev["isAllDay"], bool)
+		and isinstance(ev.get("isCancelled", False), bool)
+		and all(isinstance(ev[key], dict) and ev[key].get("dateTime") for key in ("start", "end"))
+	)
 
+
+def _event_details(calendar_name, ms_id, series_id=None):
+	"""Read a single current version. Never blend fields from different ETags."""
 	try:
 		remote = graph.graph_request(
-			"GET",
-			f"/me/events/{ms_id}",
-			doc.name,
-			headers=UTC_PREFER,
+			"GET", f"/me/events/{quote(ms_id, safe='')}", calendar_name, headers=UTC_PREFER,
 		)
-	except graph.MsGraphNotFound:
-		return ev
-
-	if not remote or remote.get("id") != ms_id:
-		raise MsGraphError(
-			_("Could not verify the removed Outlook appointment.")
-		)
-
+	except (MsGraphThrottled, graph.MsGraphAuthorizationLost, MsGraphNotFound):
+		raise
+	except Exception as exc:
+		raise MsGraphError(f"Outlook detail request failed ({type(exc).__name__}).") from exc
+	if (
+		not isinstance(remote, dict)
+		or remote.get("id") != ms_id
+		or (series_id and remote.get("seriesMasterId") != series_id)
+		or _is_removed(remote)
+		or not _usable_details(remote)
+	):
+		raise MsGraphError(_("Outlook returned incomplete or inconsistent appointment details."))
 	return remote
 
 
-def _upsert_event(doc, ev, existing_map=None):
+def _prepare_event(doc, ev, existing_map):
+	"""Resolve partial deltas before a savepoint (token refresh may commit)."""
+	ms_id = ev.get("id")
+	if not isinstance(ms_id, str) or not ms_id.strip():
+		raise MsGraphError(_("Missing Outlook appointment identifier."))
+
+	existing = existing_map.get(ms_id)
+	if existing and _is_unticked(existing, existing_map):
+		return ev
+
+	removed = _is_removed(ev)
+	if removed:
+		if not (
+			existing and doc.get("sync_history_mode") == "Fixed Start Date"
+			and ev.get("@removed") and not ev.get("isCancelled")
+		):
+			return ev
+	elif ev.get("type") == "seriesMaster" or (_IMPORT_FIELDS.issubset(ev) and _usable_details(ev)):
+		return ev
+
+	try:
+		return _event_details(doc.name, ms_id, ev.get("seriesMasterId"))
+	except (MsGraphThrottled, graph.MsGraphAuthorizationLost):
+		raise
+	except MsGraphError as exc:
+		# Only an explicit tombstone plus a 404 confirms fixed-window deletion.
+		if removed and isinstance(exc, MsGraphNotFound):
+			return ev
+		ref = hashlib.sha256(ms_id.encode()).hexdigest()[:12]
+		reason = "404" if isinstance(exc, MsGraphNotFound) else str(exc)
+		raise MsGraphError(
+			f"Outlook appointment {ref} (Event {existing or 'unimported'}): {reason} "
+			"Sync link retained for retry."
+		) from exc
+
+
+def _upsert_event(doc, ev, existing_map=None, *, prepared=False):
 	"""Create/update/delete the Frappe mirror of one Microsoft event.
 
-	``existing_map`` is the pull's prefetched id -> Event name map. Called without one — the
-	single-event paths, and the tests — the original per-event lookup still answers, because an
-	optimisation that only works when it is handed the right argument is a trap for the next
-	caller rather than a speed-up.
-
-	Returns "deleted", "updated", "created" or "skipped".
+	The pull prepares rows before its savepoints. Standalone callers use the
+	same checks here. Returns "deleted", "updated", "created" or "skipped".
 	"""
 	ms_id = ev.get("id")
-	if not ms_id:
-		return "skipped"
-
 	if existing_map is None:
-		existing = frappe.db.get_value("Event", {"custom_microsoft_event_id": ms_id}, "name")
-	else:
-		existing = existing_map.get(ms_id)
+		existing_map = _existing_event_map([ms_id])
+	if not prepared:
+		ev = _prepare_event(doc, ev, existing_map)
+	existing = existing_map.get(ms_id)
 
 	series_id = ev.get("seriesMasterId")
 
@@ -1416,9 +1467,6 @@ def _upsert_event(doc, ev, existing_map=None):
 		# Somebody unticked Sync with Microsoft Calendar on it: it is no longer kept in step in
 		# either direction, so Outlook's changes — a deletion included — are not applied to it.
 		return "skipped"
-
-	if existing and _is_removed(ev):
-		ev = _verify_fixed_window_removal(doc, ev)
 
 	if _is_removed(ev):
 		if existing:

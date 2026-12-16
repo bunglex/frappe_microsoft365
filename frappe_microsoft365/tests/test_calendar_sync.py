@@ -39,6 +39,7 @@ def ms_event(event_id="ms-1", subject="Standup", preview="Graph preview", **over
 		"end": {"dateTime": "2026-09-15T09:30:00.0000000", "timeZone": "UTC"},
 		"isAllDay": False,
 		"isCancelled": False,
+		"isOrganizer": None, "organizer": None, "attendees": [], "responseStatus": None,
 		"location": {"displayName": "Room 1"},
 		"type": "singleInstance",
 	}
@@ -189,7 +190,7 @@ class TestPull(SyncTestCase):
 		(upserted, deleted), _ = self._pull_with(
 			[
 				ms_event(event_id="ms-master", type="seriesMaster"),
-				ms_event(event_id="ms-occurrence-1", type="occurrence"),
+				ms_event(event_id="ms-occurrence-1", type="occurrence", seriesMasterId="ms-master"),
 			]
 		)
 
@@ -1570,6 +1571,7 @@ class TestPulledEventsBelongToTheirPerson(SyncTestCase):
 		self.addCleanup(lambda: frappe.flags.pop("in_microsoft_sync", None))
 		sync._upsert_event(self.calendar, {
 			"id": "AAMk-owner-1", "subject": "Their meeting",
+			"isCancelled": False, "isOrganizer": False, "bodyPreview": "", "location": None,
 			"start": {"dateTime": "2026-10-01T10:00:00.0000000", "timeZone": "UTC"},
 			"end": {"dateTime": "2026-10-01T11:00:00.0000000", "timeZone": "UTC"},
 			"isAllDay": False, "type": "singleInstance", "attendees": [],
@@ -1694,7 +1696,8 @@ class TestOurOwnSeriesDoesNotComeBack(SyncTestCase):
 			"subject": "Standup",
 			"start": {"dateTime": "2026-10-01T09:00:00.0000000", "timeZone": "UTC"},
 			"end": {"dateTime": "2026-10-01T09:15:00.0000000", "timeZone": "UTC"},
-			"isAllDay": False, "attendees": [],
+			"isAllDay": False, "attendees": [], "isCancelled": False,
+			"isOrganizer": False, "bodyPreview": "", "location": None,
 			"organizer": {"emailAddress": {"address": "org@example.com"}},
 			"responseStatus": {"response": "organizer"},
 		}
