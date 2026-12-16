@@ -1,5 +1,7 @@
 """Administrator-only, inbound-only audit of existing Outlook mirrors (bench execute)."""
 
+import re
+
 import frappe
 from frappe.utils.html_utils import sanitize_html
 
@@ -18,7 +20,25 @@ def _eligible(event, calendar):
 	)
 
 
-def _proposal(event, calendar, remote):
+_TIMING = ("all_day", "starts_on", "ends_on")
+
+
+def _historical_all_day(event, remote):
+	"""Require the exact result of importing these UTC dates without isAllDay."""
+	if event.all_day != 0 or remote["isAllDay"] is not True or remote.get("isCancelled") is not False:
+		return False
+	for boundary in (remote["start"], remote["end"]):
+		if boundary.get("timeZone") != "UTC" or not re.fullmatch(
+			r"\d{4}-\d{2}-\d{2}T00:00:00(?:\.0+)?(?:Z|\+00:00)?", boundary["dateTime"]
+		):
+			return False
+	if sync._graph_date(remote["end"]) <= sync._graph_date(remote["start"]):
+		return False
+	# Reproduce both original conversions independently, including across DST.
+	return (event.starts_on, event.ends_on) == sync._ms_times({**remote, "isAllDay": False})
+
+
+def _proposal(event, calendar, remote, repair_all_day=False):
 	values = sync._target_values(calendar, remote, locally_originated=False)
 	if isinstance(remote.get("isOrganizer"), bool):
 		values["custom_microsoft_is_organizer"] = "Yes" if remote["isOrganizer"] else "No"
@@ -39,19 +59,27 @@ def _proposal(event, calendar, remote):
 		else:
 			review.append(field)
 
-	# Never change times independently of the all-day flag, or guess which version won.
-	for field in ("all_day", "starts_on", "ends_on"):
-		if event.get(field) != values.get(field):
-			review.append(field)
+	if repair_all_day and _historical_all_day(event, remote):
+		# Include even unchanged boundaries in the locked comparison and single UPDATE.
+		changes.update({field: values[field] for field in _TIMING})
+	else:
+		review.extend(field for field in _TIMING if event.get(field) != values.get(field))
+		if repair_all_day and not remote["isAllDay"] and values["starts_on"] == values["ends_on"]:
+			# Defer zero-duration appointments entirely, including any unrelated gaps.
+			review.extend(changes)
+			changes.clear()
 	return changes, review
 
 
-def repair(calendar_name, limit=25, after="", apply=0):
-	"""Scan one name-ordered batch. Pass apply=1 explicitly to fill gaps."""
+def repair(calendar_name, limit=25, after="", apply=0, repair_all_day=0):
+	"""Scan one name-ordered batch. Timing repair and writes require separate opt-ins."""
 	frappe.only_for("System Manager")
 	limit = int(limit)
 	if not 1 <= limit <= 100 or str(apply) not in ("0", "1"):
 		frappe.throw("Use limit 1–100 and apply 0 or 1.")
+	if str(repair_all_day) not in ("0", "1"):
+		frappe.throw("Use repair_all_day 0 or 1.")
+	include_timing = str(repair_all_day) == "1"
 	write = str(apply) == "1"
 	with sync._calendar_lock(calendar_name):
 		calendar = frappe.get_doc("Microsoft Calendar", calendar_name)
@@ -75,7 +103,7 @@ def repair(calendar_name, limit=25, after="", apply=0):
 				remote = sync._event_details(
 					calendar.name, row.custom_microsoft_event_id, row.custom_microsoft_series_master_id,
 				)
-				changes, review = _proposal(row, calendar, remote)
+				changes, review = _proposal(row, calendar, remote, include_timing)
 			except (sync.MsGraphThrottled, sync.graph.MsGraphAuthorizationLost) as exc:
 				status = "throttled" if isinstance(exc, sync.MsGraphThrottled) else "authorization_lost"
 				item.update(status=status, retry_after=getattr(exc, "retry_after", None))
@@ -88,6 +116,12 @@ def repair(calendar_name, limit=25, after="", apply=0):
 				status="proposed" if changes else "review" if review else "unchanged",
 				fields=sorted(changes), review=review, empty_subject=not remote["subject"],
 			)
+			if "all_day" in changes:
+				item["proposed_timing"] = {
+					"all_day": changes["all_day"],
+					"starts_on": str(changes["starts_on"]),
+					"ends_on": str(changes["ends_on"]),
+				}
 			if write and changes:
 				prepared.append((row, changes, item))
 		else:

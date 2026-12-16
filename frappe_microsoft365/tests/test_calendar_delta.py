@@ -257,3 +257,129 @@ class TestCalendarRepair(SyncTestCase):
 			item = repair.repair(CALENDAR, apply=1)["records"][0]
 			self.assertEqual(item["fields"], ["subject"])
 			hook.assert_not_called()
+
+
+class TestHistoricalAllDay(SyncTestCase):
+	def setUp(self):
+		super().setUp()
+		for mocked in (patch.object(sync, "get_system_timezone", return_value="Europe/London"),
+			patch.object(frappe.db, "commit")):
+			mocked.start()
+			self.addCleanup(mocked.stop)
+		self._pull_with([occurrence()])
+		self.event = self._event_for("Aa1")
+		self.remote = occurrence(isAllDay=True)
+		self._dates("2027-04-12", "2027-04-13", "01", "01")
+
+	def _dates(self, first, after, start_hour, end_hour):
+		self.remote["start"] = {"dateTime": first + "T00:00:00.0000000", "timeZone": "UTC"}
+		self.remote["end"] = {"dateTime": after + "T00:00:00.0000000", "timeZone": "UTC"}
+		frappe.db.set_value("Event", self.event.name, {
+			"all_day": 0, "starts_on": f"{first} {start_hour}:00:00", "ends_on": f"{after} {end_hour}:00:00",
+		})
+		self.event.reload()
+
+	def _run(self, **options):
+		with patch.object(graph, "graph_request", return_value=self.remote) as request:
+			result = repair.repair(CALENDAR, **options)
+			request.assert_called_once_with("GET", "/me/events/Aa1", CALENDAR, headers=sync.UTC_PREFER)
+		self.event.reload()
+		return result["records"][0]
+
+	def test_summer_preview_and_independent_opt_ins(self):
+		self.assertEqual(set(self._run(apply=1)["review"]), set(repair._TIMING))
+		item = self._run(repair_all_day=1)
+		self.assertEqual(item["status"], "proposed")
+		self.assertEqual(item["proposed_timing"], {
+			"all_day": 1, "starts_on": "2027-04-12 00:00:00", "ends_on": "2027-04-12 23:59:59",
+		})
+		self.assertEqual(self.event.all_day, 0)
+		self.assertEqual(str(self.event.starts_on), "2027-04-12 01:00:00")
+		self.assertEqual(str(self.event.ends_on), "2027-04-13 01:00:00")
+
+	def test_winter_atomic_write_and_repeat(self):
+		self._dates("2027-01-03", "2027-01-04", "00", "00")
+		with (
+			patch.object(frappe.db, "set_value", wraps=frappe.db.set_value) as update,
+			patch.object(type(self.event), "save") as save,
+			patch.object(frappe, "enqueue") as enqueue,
+		):
+			self.assertEqual(self._run(apply=1, repair_all_day=1)["status"], "repaired")
+			self.assertEqual(self._run(apply=1, repair_all_day=1)["status"], "unchanged")
+			update.assert_called_once()
+			self.assertEqual(update.call_args.args[:2], ("Event", self.event.name))
+			# Frappe adds its audit columns to the supplied dict in place.
+			fields = set(update.call_args.args[2]) - {"modified", "modified_by"}
+			self.assertEqual(fields, {"all_day", "starts_on", "ends_on"})
+			save.assert_not_called()
+			enqueue.assert_not_called()
+		self.assertEqual(self.event.all_day, 1)
+		self.assertEqual(str(self.event.ends_on), "2027-01-03 23:59:59")
+		self.assertEqual(self.event.custom_microsoft_event_id, "Aa1")
+
+	def test_multi_day_occurrence_and_exception_across_dst(self):
+		for kind, first, after, last, start_hour, end_hour in (
+			("occurrence", "2027-03-27", "2027-03-30", "2027-03-29", "00", "01"),
+			("exception", "2027-10-30", "2027-11-02", "2027-11-01", "01", "00"),
+		):
+			with self.subTest(kind=kind):
+				self._dates(first, after, start_hour, end_hour)
+				self.remote["type"] = kind
+				self.assertEqual(self._run(apply=1, repair_all_day=1)["status"], "repaired")
+				self.assertEqual(str(self.event.starts_on), first + " 00:00:00")
+				self.assertEqual(str(self.event.ends_on), last + " 23:59:59")
+				self.assertEqual(self.event.custom_microsoft_series_master_id, "Master")
+
+	def test_zero_duration_timed_null_end_untouched(self):
+		self.remote.update(isAllDay=False, end=self.remote["start"])
+		frappe.db.set_value("Event", self.event.name, {"ends_on": None, "location": ""})
+		item = self._run(apply=1, repair_all_day=1)
+		self.assertFalse(item["fields"])
+		self.assertIn("ends_on", item["review"])
+		self.assertIsNone(self.event.ends_on)
+		self.assertFalse(self.event.location)
+
+	def test_unrelated_mismatch_and_invalid_range_stay_for_review(self):
+		for end in ("2027-04-14T00:00:00", "2027-04-12T00:00:00", "2027-04-13T00:01:00"):
+			self.remote["end"]["dateTime"] = end
+			self.assertEqual(self._run(apply=1, repair_all_day=1)["status"], "review")
+			self.assertEqual(self.event.all_day, 0)
+
+	def test_pending_edits_prevent_reads_and_writes(self):
+		frappe.db.set_value("Event", self.event.name, "custom_microsoft_pending_changes", '{"subject":"Local"}')
+		with patch.object(graph, "graph_request") as request:
+			item = repair.repair(CALENDAR, apply=1, repair_all_day=1)["records"][0]
+			self.assertEqual(item["status"], "protected")
+			request.assert_not_called()
+		self.event.reload()
+		self.assertEqual(self.event.all_day, 0)
+
+	def test_concurrent_change_to_unchanged_winter_boundary_blocks_whole_write(self):
+		self._dates("2027-01-03", "2027-01-04", "00", "00")
+
+		def edit(*args, **kwargs):
+			frappe.db.set_value("Event", self.event.name, "starts_on", "2027-01-03 09:00:00",
+				update_modified=False)
+			return self.remote
+
+		with patch.object(graph, "graph_request", side_effect=edit):
+			item = repair.repair(CALENDAR, apply=1, repair_all_day=1)["records"][0]
+		self.assertEqual(item["status"], "changed_since_read")
+		self.event.reload()
+		self.assertEqual(self.event.all_day, 0)
+		self.assertEqual(str(self.event.starts_on), "2027-01-03 09:00:00")
+		self.assertEqual(str(self.event.ends_on), "2027-01-04 00:00:00")
+
+	def test_non_midnight_matching_timed_values_are_not_proof(self):
+		self.remote["start"]["dateTime"] = "2027-04-12T08:00:00"
+		frappe.db.set_value("Event", self.event.name, "starts_on", "2027-04-12 09:00:00")
+		self.assertEqual(self._run(apply=1, repair_all_day=1)["status"], "review")
+		self.assertEqual(self.event.all_day, 0)
+
+	def test_missing_cancellation_state_or_invalid_option_cannot_write_times(self):
+		del self.remote["isCancelled"]
+		self.assertEqual(self._run(apply=1, repair_all_day=1)["status"], "review")
+		with self.assertRaises(frappe.ValidationError):
+			repair.repair(CALENDAR, apply=1, repair_all_day="yes")
+		self.event.reload()
+		self.assertEqual(self.event.all_day, 0)

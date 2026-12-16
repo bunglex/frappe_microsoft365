@@ -66,7 +66,7 @@ and Frappe before approving any writes.
 - `fields` lists blank fields that can be filled, including a placeholder subject.
   The scan also checks records with valid subjects. `empty_subject` means Outlook itself
   supplied an empty or null subject.
-- `review` lists differences that remain untouched, including times, all-day status and
+- `review` lists differences that remain untouched, including unapproved timing changes and
   conflicting nonempty text. These can coexist with proposed repairs to other fields.
 - `protected` covers pending changes, saved conflict state, orphan flags, ownership
   mismatches, disabled sync and missing IDs. `changed_since_read` means the locked
@@ -92,6 +92,54 @@ The procedure updates existing Event fields in place, bypassing Event save hooks
 It never issues an Outlook write. Re-run the dry run from the same starting cursor
 after each batch or interruption. Already filled values should no longer be proposed.
 A second complete scan catches new records inserted before an earlier cursor.
+
+## Optional historical all-day correction
+
+The ordinary audit and apply commands leave timing differences for review. Add
+`"repair_all_day":1` to **each** batch to include proven timed-to-all-day corrections.
+This option also retains the ordinary gap repairs. Review all proposed fields.
+Zero-duration timed appointments, including mirrors with a missing end, are deferred
+entirely in this mode.
+
+Start at the beginning with a fresh cursor, including any batches audited previously.
+Preview a small batch first.
+
+```bash
+bench --site SITE execute frappe_microsoft365.calendar_repair.repair \
+  --kwargs '{"calendar_name":"CALENDAR_NAME","limit":10,"repair_all_day":1}'
+```
+
+A timing proposal requires a currently timed mirror and a matching, explicitly
+non-cancelled all-day Graph event. Both Graph boundaries must be UTC midnights
+with a positive date range. Both stored times must exactly match the original timed
+conversion in the current site timezone. A timezone configuration change, a moved
+appointment, an ambiguous response or another timing pattern may leave records for
+manual review. Counts of timing discrepancies are not counts of approved repairs.
+
+Check each `proposed_timing` against Outlook. For example, a London mirror running
+from 01:00 on 12 April 2027 to 01:00 on 13 April should show the following values
+if Graph confirms a single all-day appointment on 12 April.
+
+```json
+{"all_day": 1, "starts_on": "2027-04-12 00:00:00", "ends_on": "2027-04-12 23:59:59"}
+```
+
+The importer treats all-day dates as calendar dates. Graph's end is exclusive.
+The last included date ends at 23:59:59 even across daylight-saving changes.
+The repair checks and writes all three fields together, including a winter start
+already at midnight. It retains the existing Event and recurring occurrence IDs.
+
+After backup and approval, apply the same batch with both options enabled.
+
+```bash
+bench --site SITE execute frappe_microsoft365.calendar_repair.repair \
+  --kwargs '{"calendar_name":"CALENDAR_NAME","limit":10,"repair_all_day":1,"apply":1}'
+```
+
+Repeat the preview with the same starting cursor to verify the corrections. Investigate
+errors or concurrent changes before advancing. Supply the returned `next_after` as
+`after` on the next preview and its corresponding apply call. Stop at a null cursor.
+Keep reports private because timing proposals include appointment dates and times.
 
 ## Rollout checks
 
