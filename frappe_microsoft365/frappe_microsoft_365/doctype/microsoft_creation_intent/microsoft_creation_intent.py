@@ -139,8 +139,8 @@ def reserve(event, connection):
 		db.sql(
 			"""insert into `tabMicrosoft Creation Intent`
 				(name, creation, modified, owner, modified_by, docstatus, idx,
-				 event_name, connection_digest, approval_digest, transaction_id)
-			values (%s, NOW(), NOW(), %s, %s, 0, 0, %s, %s, %s, %s)""",
+				 event_name, connection_digest, approval_digest, transaction_id, creation_proof, resolution)
+			values (%s, NOW(), NOW(), %s, %s, 0, 0, %s, %s, %s, %s, NULL, NULL)""",
 			(name, event.owner, event.owner, event.name, connection,
 			 calendar_binding.digest(event.creation, event.custom_microsoft_pending_changes), transaction_id),
 		)
@@ -148,13 +148,13 @@ def reserve(event, connection):
 	return transaction_id
 
 
-def remember(event_name, transaction_id, ms_id, *, attempt=None):
+def remember(event_name, transaction_id, ms_id, *, attempt=None, proof=None):
 	"""An ID for investigation if the Event write fails. Never use it to guess a link."""
 	with closing(microsoft_graph.independent_db()) as db:
 		db.sql(
-			"""update `tabMicrosoft Creation Intent` set returned_id=%s, modified=NOW()
-			where name=%s and transaction_id=%s""",
-			(ms_id, attempt or calendar_binding.digest(event_name), transaction_id),
+			"""update `tabMicrosoft Creation Intent` set returned_id=%s, creation_proof=%s, modified=NOW()
+			where name=%s and transaction_id=%s and returned_id is null and resolution is null""",
+			(ms_id, proof, attempt or calendar_binding.digest(event_name), transaction_id),
 		)
 		db.commit()
 
@@ -166,7 +166,7 @@ def compensate(event, connection, transaction_id, ms_id, cancel):
 	with closing(microsoft_graph.independent_db()) as db:
 		rows = db.sql(
 			"""select name, event_name, owner, connection_digest, approval_digest, transaction_id, returned_id, linked
-			from `tabMicrosoft Creation Intent` where name=%s for update""", key,
+			from `tabMicrosoft Creation Intent` where name=%s and resolution is null for update""", key,
 		)
 		# Compare opaque identifiers exactly, independent of database collation.
 		if not rows or rows[0] != (key, event.name, event.owner, connection, approval, transaction_id, ms_id, 0):
@@ -180,7 +180,7 @@ def compensate(event, connection, transaction_id, ms_id, cancel):
 			return
 		if cancel():
 			db.sql(
-				"delete from `tabMicrosoft Creation Intent` where name=%s and transaction_id=%s",
+				"delete from `tabMicrosoft Creation Intent` where name=%s and transaction_id=%s and resolution is null",
 				(key, transaction_id),
 			)
 			db.commit()
@@ -200,17 +200,23 @@ def retire(event_name, transaction_id, *, linked_id=None, attempt=None):
 			)
 			if not rows or rows[0][0] != linked_id or (rows[0][1] or None) != attempt:
 				return
-			if attempt:
+			key = attempt or calendar_binding.digest(event_name)
+			if attempt or db.sql(
+				"""select name from `tabMicrosoft Creation Intent`
+				where name=%s and transaction_id=%s and creation_proof is not null""",
+				(key, transaction_id),
+			):
+				# Keep the Teams receipt even for an edit of a pre-draft Event.
 				# A lost Desk response can be retried even after commit or deletion.
 				db.sql(
 					"""update `tabMicrosoft Creation Intent` set linked=1, modified=NOW()
-					where name=%s and transaction_id=%s and event_name=%s""",
-					(attempt, transaction_id, event_name),
+					where name=%s and transaction_id=%s and event_name=%s and resolution is null""",
+					(key, transaction_id, event_name),
 				)
 				db.commit()
 				return
 		db.sql(
-			"delete from `tabMicrosoft Creation Intent` where name=%s and transaction_id=%s",
+			"delete from `tabMicrosoft Creation Intent` where name=%s and transaction_id=%s and resolution is null",
 			(attempt or calendar_binding.digest(event_name), transaction_id),
 		)
 		db.commit()

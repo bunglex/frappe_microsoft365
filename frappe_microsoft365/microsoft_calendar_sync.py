@@ -2252,6 +2252,9 @@ def _push(doc):
 				sent = _create_in_graph(doc.name, row.name, connection=connection)
 			if sent:
 				count += 1
+		except _DraftIndexError as exc:
+			doc.flags.push_warning = str(exc)
+			frappe.log_error(title=f"MS creation held: {row.name}", message=str(exc))
 		except MsGraphThrottled as exc:
 			doc.flags.push_warning = str(exc)
 			frappe.db.commit()  # nosemgrep
@@ -2367,6 +2370,32 @@ def _prepare_patch(cal, event, base, remote, body, *, imported=False, actor=None
 	return _still_approved(cal, event, imported=imported, actor=actor)
 
 
+class _DraftIndexError(MsGraphError):
+	"""No creation request was made. Preserve the approval for later review."""
+
+
+def _require_draft_index():
+	"""Inspect on the Event writer. Its FOR UPDATE holds the metadata lock through dispatch."""
+	message = _(
+		"Microsoft creation held. Ask your administrator to verify MariaDB unique checks and "
+		"the full single-column unique index on Event.custom_microsoft_creation_attempt. "
+		"Review the pending invitation before resuming sync."
+	)
+	try:
+		if frappe.db.db_type == "mariadb" and frappe.db.sql("SELECT @@SESSION.unique_checks")[0][0] == 1:
+			# Filtering by column first could hide the rest of a composite key.
+			indexes = {}
+			for row in frappe.db.sql("SHOW INDEX FROM `tabEvent`", as_dict=True):
+				indexes.setdefault(row["Key_name"], []).append(
+					(row["Non_unique"], row["Seq_in_index"], row["Column_name"], row["Sub_part"])
+				)
+			if any(name and parts == [(0, 1, intent.ATTEMPT, None)] for name, parts in indexes.items()):
+				return
+	except Exception as exc:
+		raise _DraftIndexError(message) from exc
+	raise _DraftIndexError(message)
+
+
 def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=None, actor=None):
 	"""Only a still-unlinked, owner-approved Event can enter the POST path."""
 	locked = _locked_outbound(calendar_name, event_name, None, connection, actor=actor)
@@ -2384,9 +2413,21 @@ def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=Non
 		return False
 	graph._raise_if_paused(calendar_name)
 	with graph.calendar_transaction(calendar_name):
+		_require_draft_index()
+		attempt = event.get(intent.ATTEMPT) or None
+		unconfirmed = _("Creation unconfirmed. Check the original mailbox before retrying.")
 		try:
-			attempt = event.get(intent.ATTEMPT) or None
 			transaction_id = intent.reserve(event, connection)
+		except Exception:
+			_hold(event, unconfirmed)
+			raise
+		try:
+			_require_draft_index()
+		except _DraftIndexError:
+			# Only our new, definitely unsent transaction can be released.
+			intent.retire(event_name, transaction_id, attempt=attempt)
+			raise
+		try:
 			response = graph.graph_request(
 				"POST", "/me/events", calendar_name, json={**body, "transactionId": transaction_id},
 				raw=live_doc is not None,
@@ -2395,7 +2436,12 @@ def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=Non
 			ms_id = created.get("id") if isinstance(created, dict) else None
 			if not isinstance(ms_id, str) or not ms_id.strip():
 				raise MsGraphError(_("Microsoft creation could not be confirmed."))
-			intent.remember(event.name, transaction_id, ms_id, attempt=attempt)
+			proof = None
+			if body.get("isOnlineMeeting") and (live_doc is None or response.status_code == 201):
+				from frappe_microsoft365.teams_reconciliation import creation_proof
+
+				proof = creation_proof(event, connection, transaction_id, created)
+			intent.remember(event.name, transaction_id, ms_id, attempt=attempt, proof=proof)
 			if live_doc is not None and response.status_code != 201:
 				raise MsGraphError(_("Microsoft creation could not be confirmed."))
 			if created.get("transactionId", transaction_id) != transaction_id:
@@ -2423,10 +2469,10 @@ def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=Non
 			if getattr(exc, "refused", False):
 				intent.retire(event_name, transaction_id, attempt=attempt)
 			else:
-				_hold(event, _("Creation unconfirmed. Check the original mailbox before retrying."))
+				_hold(event, unconfirmed)
 			raise
 		except Exception:
-			_hold(event, _("Creation unconfirmed. Check the original mailbox before retrying."))
+			_hold(event, unconfirmed)
 			raise
 	return True
 
@@ -3418,6 +3464,9 @@ def event_on_update(doc, method=None):
 			event_name=doc.name, calendar_name=cal.name, event_owner=owner,
 			connection=connection, ms_event_id=ms_id,
 		)
+	except _DraftIndexError as exc:
+		frappe.log_error(title=f"MS creation held: {doc.name}", message=str(exc))
+		frappe.msgprint(str(exc), indicator="orange")
 	except Exception:
 		frappe.log_error(title=f"MS Event on_update sync failed: {doc.name}")
 		if doc.get(intent.ATTEMPT) and not ms_id:
@@ -3518,6 +3567,9 @@ def _run_event_job(event_name, calendar_name, event_owner, connection, ms_event_
 			sent = _patch_in_graph(calendar_name, event_name, ms_event_id, connection, actor=event_owner)
 		else:
 			sent = _create_in_graph(calendar_name, event_name, connection=connection, actor=event_owner)
+	except _DraftIndexError as exc:
+		frappe.log_error(title=f"MS creation held: {event_name}", message=str(exc))
+		sent = False
 	except Exception:
 		frappe.log_error(title=f"MS Event sync held: {event_name}")
 		sent = False

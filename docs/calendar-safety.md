@@ -24,6 +24,9 @@ Calendar sync is scheduled every 5 minutes. Meeting artifacts are checked every
 dispatch. After re-enabling, review unsent work. The current owner, connection,
 approval and sync choices still apply. A failed cancellation needs owner review.
 
+For a **Microsoft creation held** schema warning, see [draft index recovery](draft-index.md).
+For an uncertain Teams save, use [owner reconciliation](#owner-reconciliation) before retrying.
+
 ## When a change is held
 
 Check **Microsoft Pending Error** on the Event, **Last Sync Error** on its calendar and
@@ -153,13 +156,63 @@ connection digest, approval digest, Graph transaction ID, any returned ID and
 the linked flag. An Event number alone is insufficient. A different Event may
 now use it. Never attach, clear or cancel anything solely by that number.
 
-If the outcome is uncertain, preserve the reservation. Compare the original
-mailbox and local links with the owner. If the meeting exists, keep the
-existing invitation and reconcile it with the original calendar, including
-any imported copy. An empty search cannot prove non-delivery. Only start a
-replacement draft after explicit reconciliation. There is no automatic
-relink or cancellation of uncertain outcomes. An interrupted commit can
-leave a correct link with an unconfirmed flag. Verify both records.
+### Owner reconciliation
+
+A failing pre-commit callback can discard rollback callbacks before the SQL
+transaction commits. An invitation may survive a failed insert or edit.
+A retry can even return HTTP 200 with a mailbox warning. If a process has
+failed during commit, retire its database connection before resuming work.
+A draft lock may survive rollback on that connection. A released lock says
+nothing about delivery.
+
+Keep dispatch and submissions paused. Preserve your snapshots and provider
+history. Use the original site and the original owner's authenticated Frappe
+session. Keep the original connection enabled and authorised for read-only
+verification. Calendar push can remain off. No new role or database access
+is required. A manager cannot act for another owner.
+
+POST to these methods under `/api/method/frappe_microsoft365.teams_reconciliation.`.
+Use separate requests. Read each response's `message` object.
+
+1. **Find** a lost reference with `references`. Pass `calendar_name` as the
+   Microsoft Calendar document name. This lists that owner's attempts on
+   the current connection, newest first, including older holds. Pass `start`
+   in increments of 50 for more pages. Compare creation times and any
+   existing reference. A listed attempt alone does not prove delivery.
+2. **Review** with `review`, passing only `reference`. Compare the returned
+   calendar, exact `appointment_id`, `transaction_id`, local `event` and
+   `outcome` with the original mailbox and owner records. An Event number
+   may now belong to another meeting. If the evidence disagrees, stop.
+3. **Confirm** only the reviewed disposition. POST `reference` and the
+   returned `revision` to `confirm`. A stale revision requires fresh review.
+   If the response is lost, call `review` again. A response with
+   `resolved: true` is the signed historical decision, including the actor,
+   time, verified identity, provider version and evidence digests. It does
+   not describe subsequent changes in Outlook.
+
+| Outcome | Meaning at confirmation |
+| --- | --- |
+| `original` | Verified link on the original Event. Continue using that Event. |
+| `imported` | Verified Outlook mirror. Keep it separate from any reverted local Event. |
+| `remote` | Verified invitation with no matching local link. Use the existing Outlook appointment. A later normal import can supply a mirror. |
+
+Confirmation records the accepted invitation on the reservation. It never
+creates, edits or cancels a provider appointment, changes Event content,
+or attaches a link. An old pending warning or approval can remain on a
+reverted Event. The reservation permanently prevents another creation from
+that reference. Keep the original local work separate and leave sync off
+on a reverted local copy.
+
+The server checks a signed creation receipt bound to the site, original
+owner, reference, Event creation, approval, connection, transaction,
+appointment and join link. It verifies the current delegated account,
+default calendar and active Teams appointment by exact ID, then checks
+competing claims and permissions under lock. A change of generation,
+missing receipt, conflicting link, missing transaction ID, cancellation,
+empty search or provider failure keeps the reservation held. Preserve
+the reference, owner, original mailbox history and request time for joint
+review with the administrator and connector maintainer. Never manufacture
+approval evidence, delete the hold, cancel by ID alone or send a replacement.
 
 Saved Events without a draft reference still use their Event key. A known
 authentication or rate-limit refusal can retry with the same transaction ID
@@ -170,9 +223,11 @@ these separately before allowing new submissions.
 
 ## Upgrade and operational checks
 
-Sites already on the unique Event field and linked-intent schema need no schema
-change or backfill for paused saves and local withdrawal. Verify the physical
-unique index before enabling submissions. Reload all processes together. Keep
+Run normal migration before starting corrected processes. Verify the two
+nullable Microsoft Creation Intent fields `creation_proof` and `resolution`
+and the [physical unique index](draft-index.md). No historical receipt or
+resolution is backfilled. Keep the site signing key with the protected
+recovery set. Reload all processes together. Keep
 submissions and outbound workers stopped during a code rollback. Preserve newer
 references, intents and pending approvals. Earlier code can miss a saved draft
 without a reservation. A database restore cannot undo a provider operation.
