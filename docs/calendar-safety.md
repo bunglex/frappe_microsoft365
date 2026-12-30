@@ -64,6 +64,19 @@ Do not start another Event to recover a missing reply. Check the original mailbo
 and saved Events with the owner first. A browser reload can discard an unsaved
 form. The connector cannot identify a retyped invitation as the earlier draft.
 
+If validation stops a new meeting, correct the details on that form. To keep it
+local, untick **Add Teams meeting** and **Sync with Microsoft Calendar**. The
+unused signature can stay on the form, even after expiry. To send an ordinary
+Outlook invitation instead, leave sync selected and untick only Teams. A retained
+ticket must still be valid for that owner and connection when syncing.
+
+If Desk says the draft was saved, open the existing Event. If another save is
+in progress, wait for it to finish and check saved Events. A unique-reference
+error also means you should check for the original before trying again.
+Pausing push or Microsoft Settings can leave a saved
+invitation waiting for approval checks at dispatch. Editing a stale draft cannot
+withdraw that approval. Make any intended change on the saved Event as its owner.
+
 Non-Desk creators of new synchronised Teams Events must also prepare the draft.
 As the owner, POST `frappe_microsoft365.microsoft_calendar_sync.prepare_teams_draft`
 with the native `new-event-…` name as `draft` and the selected `calendar_name`.
@@ -71,20 +84,39 @@ Keep that name and the returned `custom_microsoft_creation_attempt` value for
 retries. Native `savedocs` copies the name into `localname`. For a direct insert
 supply `localname` explicitly. The signature covers Teams creation, the draft,
 the authenticated owner, the verified connection including its generation, and
-issue time. A missing, invalid or over-24-hour signature stops the save. Expiry
+issue time. A missing, invalid or over-24-hour signature blocks Teams creation. Expiry
 or a fresh signature never clears a reservation. Existing Events need no ticket.
 
-The insert hook checks the connection under lock before Event numbering.
-Only the stable draft digest is stored on the Event. This unique reference
-also keys the **Microsoft Creation Intent**, even after a rollback frees an
-Event number. The database primary key fences competing sends. The separately
-committed reservation precedes POST. Acknowledgement records the returned ID.
+On MariaDB a nonblocking lock scoped to this site and draft protects Event
+numbering from competing submissions. Commit, rollback or connection closure
+releases it. A savepoint alone keeps the lock on that connection. Signed
+outbound requests also check the calendar under lock before numbering.
+Every valid Desk draft name claims the same unique Event field
+for all save choices, including a ticketless local save. The field stores only
+the digest of the draft identity. The first successful insert wins. The reference
+alone grants no approval and starts no provider work. Ordinary validation rollback
+releases the Event claim. After insertion the server checks for an independently
+committed **Microsoft Creation Intent** again before approval or local commit.
+This covers a competing save that rolled back while this insert was waiting.
+
+The reference also keys the intent, even after rollback frees an Event number.
+The intent primary key fences competing sends. The separately committed
+reservation precedes POST. Acknowledgement records the returned ID.
 After commit, a fresh read checks both the exact appointment ID and reference
 before marking the attempt linked. Completed draft rows remain as evidence
 against stale submissions, including after deletion. Budget one retained row
-per successful initial Teams draft. No automatic expiry or purge runs.
+per successfully dispatched draft with a reference. No automatic expiry or purge runs.
 
 ### Operator review
+
+| Evidence for this reference | Action |
+| --- | --- |
+| Signature only, client validation failure, or server rollback with no Event or intent | Correct the original form or save it locally. |
+| Local Event only | Open that Event. A local save has no outbound approval. |
+| Saved Event with pending approval and no intent | Review the owner's saved revision and connection before resuming. Catch-up can still send it. |
+| Intent committed, request in flight or outcome unknown | Hold retries, even if the Event is absent. Investigate with the owner. |
+| Returned ID without a confirmed link | Preserve it for investigation. Never infer a successful local save. |
+| Linked appointment, including one later deleted | Keep the completed intent. Do not resubmit the old draft. |
 
 Use the creation reference shown by Desk or stored on the Event to find the
 intent on the original site. There are no new Desk permissions. Check owner,
@@ -100,7 +132,7 @@ replacement draft after explicit reconciliation. There is no automatic
 relink or cancellation of uncertain outcomes. An interrupted commit can
 leave a correct link with an unconfirmed flag. Verify both records.
 
-Existing reservations for saved Events still use their Event key. A known
+Saved Events without a draft reference still use their Event key. A known
 authentication or rate-limit refusal can retry with the same transaction ID
 within the request. A definitive refusal or verified rollback compensation
 can retire a reservation. A lost response or ambiguous acceptance cannot.
@@ -108,6 +140,13 @@ Historical interrupted drafts have no recoverable draft identity. Inventory
 these separately before allowing new submissions.
 
 ## Upgrade and operational checks
+
+Sites already on the unique Event field and linked-intent schema need no schema
+change or backfill for paused saves and local withdrawal. Verify the physical
+unique index before enabling submissions. Reload all processes together. Keep
+submissions and outbound workers stopped during a code rollback. Preserve newer
+references, intents and pending approvals. Earlier code can miss a saved draft
+without a reservation. A database restore cannot undo a provider operation.
 
 The connector requires the hidden, server-managed Data field
 `Microsoft Calendar.sync_generation`. The provider object ID and the local record name
@@ -184,3 +223,11 @@ Never deduplicate at the mock.
    another connection and an edited invitation. Verify that a successful
    response lost on its way to Desk leaves the original form protected.
    A new form with identical details must receive its own join link.
+4. Repeat with calendar push paused, then with Microsoft Settings disabled.
+   Lose the successful response. Retry with Teams unticked, both with and
+   without the ticket. Race signed and edited saves on separate connections.
+   Expect one pending Event and no POST until resumption. Run catch-up and
+   worker delivery twice. Expect one creation and no cancellation in total.
+5. Fail validation with a missing Subject in Desk and an invalid time through
+   savedocs. Correct the details and turn off Teams and sync on the same form.
+   Expect one local Event, no pending approval, intent or later dispatch.

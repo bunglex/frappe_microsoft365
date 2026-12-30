@@ -3359,8 +3359,15 @@ def _hold(event, message):
 
 def event_on_update(doc, method=None):
 	"""Record the approved revision with the Event, even if the queue or calendar is paused."""
+	if frappe.flags.in_microsoft_sync:
+		return
+	if doc.flags.in_insert and doc.get(intent.ATTEMPT):
+		# The unique INSERT may have waited for another save that reserved
+		# independently and then rolled back. Recheck while we own the key,
+		# before even a local-only save can commit or an approval can be made.
+		intent.check_unreserved(doc.get(intent.ATTEMPT))
 	if (
-		frappe.flags.in_microsoft_sync or not doc.get("custom_sync_with_microsoft_calendar")
+		not doc.get("custom_sync_with_microsoft_calendar")
 		or not doc.get("custom_microsoft_calendar") or doc.get("custom_pulled_from_microsoft")
 	):
 		return

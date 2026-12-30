@@ -14,6 +14,7 @@ from frappe_microsoft365 import calendar_binding, microsoft_graph
 
 DOCTYPE = "Microsoft Creation Intent"
 ATTEMPT = "custom_microsoft_creation_attempt"
+DRAFT_NAME = re.compile(r"new-event-[a-zA-Z0-9_-]{6,64}")
 DRAFT_LIFETIME = 24 * 60 * 60
 
 
@@ -39,7 +40,7 @@ def _connection(calendar_name):
 
 
 def draft_key(draft):
-	if not isinstance(draft, str) or not re.fullmatch(r"new-event-[a-zA-Z0-9_-]{6,64}", draft):
+	if not isinstance(draft, str) or not DRAFT_NAME.fullmatch(draft):
 		frappe.throw(_("This Teams draft has no valid identity. Check the original mailbox before starting again."))
 	# Reissuing a signature, changing the account or editing the invitation
 	# must never allocate a second reservation for the same Desk document.
@@ -56,30 +57,57 @@ def validate_draft(doc):
 	"""Desk savedocs preserves the temporary name in localname before allocating EV..."""
 	token = doc.get(ATTEMPT)
 	draft = doc.get("localname")
-	teams = doc.get("custom_sync_with_microsoft_calendar") and doc.get("custom_add_teams_meeting")
-	if not (teams or token):
-		# Removing both the ticket and the Teams option must not turn a retry
-		# into an ordinary queued invitation for the same Desk draft.
-		if draft:
-			_check_unused(calendar_binding.digest("teams-draft", draft))
+	sync = doc.get("custom_sync_with_microsoft_calendar")
+	teams = sync and doc.get("custom_add_teams_meeting")
+	if not (teams or token) and not (isinstance(draft, str) and DRAFT_NAME.fullmatch(draft)):
 		return
+
+	# The same Desk name can arrive first as Teams, Outlook or a local opt-out.
+	# All three must compete for the same unique Event column, even without a
+	# ticket. A validation rollback releases that claim with the Event.
 	key = draft_key(draft)
-	if not teams or not doc.get("custom_microsoft_calendar") or doc.get("custom_teams_join_url"):
-		frappe.throw(_("Teams meeting details changed. Check the original mailbox before starting again."))
+	if not doc.meta.has_field(ATTEMPT):
+		frappe.throw(_("The Event creation reference is unavailable. Ask your administrator to check the installation."))
+	_lock_draft(key)
+	if sync and (teams or token):
+		_verify_ticket(doc, draft, token)
+
+	# A local save needs no authority to send. Never store the ticket itself
+	# or let an expired one prevent withdrawal of an unused request.
+	check_unreserved(key, check_event=True)
+	doc.set(ATTEMPT, key)
+
+
+def _lock_draft(key):
+	# On MariaDB overlapping writers can lose the naming-series update
+	# before reaching the unique index. Refuse the competing request early.
+	if frappe.db.db_type != "mariadb":
+		return
+	lock = calendar_binding.digest("event-draft", frappe.local.site, key)
+	if frappe.db.sql("SELECT GET_LOCK(%s, 0)", lock)[0][0] != 1:
+		frappe.throw(_("This draft is being saved. Wait for that save and check saved Events before trying again."))
+
+	def release():
+		frappe.db.sql("SELECT RELEASE_LOCK(%s)", lock)
+
+	frappe.db.after_commit.add(release)
+	frappe.db.after_rollback.add(release)
+
+
+def _verify_ticket(doc, draft, token):
+	if not doc.get("custom_microsoft_calendar") or doc.get("custom_teams_join_url"):
+		frappe.throw(_("Check the selected Microsoft Calendar and meeting details before saving."))
 	connection = _connection(doc.custom_microsoft_calendar)
 	issued, _separator, signature = token.partition(".") if isinstance(token, str) else ("", "", "")
 	if not (
-		doc.meta.has_field(ATTEMPT) and re.fullmatch("[0-9]{10}", issued)
+		re.fullmatch("[0-9]{10}", issued)
 		and 0 <= time.time() - int(issued) <= DRAFT_LIFETIME
 		and hmac.compare_digest(signature.encode(), _signature(draft, connection, issued).encode())
 	):
 		frappe.throw(_("Cannot verify this Teams draft. Check the original mailbox before starting again."))
 
-	_check_unused(key)
-	doc.set(ATTEMPT, key)
 
-
-def _check_unused(key):
+def check_unreserved(key, *, check_event=False):
 	# Read outside the Event snapshot because an interrupted request can
 	# have committed only the reservation, even before a savepoint rollback.
 	with closing(microsoft_graph.independent_db()) as db:
@@ -88,6 +116,13 @@ def _check_unused(key):
 				"This draft may already have sent an invitation. Check the original mailbox and saved Events "
 				"with your administrator before trying again. Creation reference {0}."
 			).format(key))
+		# Cover both a commit since our snapshot and a prior insert in
+		# this transaction. After our own unique INSERT only the intent matters.
+		if check_event and (
+			db.sql("select name from `tabEvent` where custom_microsoft_creation_attempt=%s", key)
+			or frappe.db.exists("Event", {ATTEMPT: key})
+		):
+			frappe.throw(_("This draft has already been saved. Open the saved Event to review or change it."))
 
 
 def reserve(event, connection):
