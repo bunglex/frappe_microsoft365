@@ -572,7 +572,7 @@ class TestOutlookEditsSurviveAPush(GraphTestCase):
 		self.fake = FakeGraph(
 			{
 				("POST", f"{GRAPH}/me/events"): {"id": self.ID},
-				("PATCH", f"{GRAPH}/me/events/{self.ID}"): {"id": self.ID},
+				("PATCH", f"{GRAPH}/me/events/{self.ID}"): lambda url, body: {"id": self.ID, **body},
 				("GET", f"{GRAPH}/me/events/{self.ID}"): {
 					"id": self.ID, "@odata.etag": "v1", "subject": "Design review",
 					"attendees": [
@@ -829,7 +829,7 @@ class TestOurSeriesFollowsOutlook(GraphTestCase):
 		}
 		fake = FakeGraph({
 			("GET", f"{GRAPH}/me/events/{self.MASTER}"): remote,
-			("PATCH", f"{GRAPH}/me/events/{self.MASTER}"): {"id": self.MASTER},
+			("PATCH", f"{GRAPH}/me/events/{self.MASTER}"): lambda url, body: {"id": self.MASTER, **body},
 		})
 		state = sync._sync_state_of(sync._event_to_graph_body(self.series))
 		sync._write_sync_state(self.series.name, state)

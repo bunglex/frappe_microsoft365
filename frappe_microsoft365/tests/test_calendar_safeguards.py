@@ -20,14 +20,18 @@ from frappe_microsoft365.tests.test_calendar_sync import (
 	ms_event,
 )
 
-OTHER = "_Test second calendar binding"
 REMOVED = {"@removed": {"reason": "deleted"}}
 
 
 class CalendarSafetyCase(SyncTestCase):
 	def setUp(self):
+		# Native integration tests share a transaction within a class. Include
+		# user, mirror and secondary calendar fixtures in this test's rollback.
+		frappe.db.savepoint("calendar_safety_fixture")
+		self.addCleanup(frappe.db.rollback, save_point="calendar_safety_fixture")
 		super().setUp()
 		self.addCleanup(frappe.set_user, "Administrator")
+		self.other_name = "_Test second calendar binding " + frappe.generate_hash(length=10)
 		stack = ExitStack()
 		self.addCleanup(stack.close)
 		stack.enter_context(patch.object(sync.background, "health", return_value=HEALTHY_QUEUE))
@@ -41,10 +45,10 @@ class CalendarSafetyCase(SyncTestCase):
 
 	def _other(self, owner="Administrator"):
 		doc = frappe.get_doc(
-			doctype="Microsoft Calendar", account_name=OTHER, user=owner, authorized=1, enabled=1,
+			doctype="Microsoft Calendar", account_name=self.other_name, user=owner, authorized=1, enabled=1,
 			push_to_microsoft_calendar=1, pull_from_microsoft_calendar=1, sync_edit_imported_events=1,
 		).insert()
-		frappe.db.set_value("Microsoft Calendar", OTHER, "microsoft_account_id", "another-oid")
+		frappe.db.set_value("Microsoft Calendar", self.other_name, {"microsoft_account_id": "another-oid", "ms_calendar_id": "default"})
 		return doc.reload()
 
 	def _job_for(self, kind):
@@ -360,7 +364,7 @@ class TestOwnerApproval(CalendarSafetyCase):
 		unlinked.custom_sync_with_microsoft_calendar = 1
 		unlinked.custom_microsoft_calendar = other.name
 		unlinked.save()
-		self.assertEqual(unlinked.reload().custom_microsoft_calendar, OTHER)
+		self.assertEqual(unlinked.reload().custom_microsoft_calendar, self.other_name)
 		linked = self._local_event(ms_id="opt-out")
 		state = linked.custom_microsoft_sync_state
 		self.queue.reset_mock()
@@ -384,7 +388,7 @@ class TestOwnerApproval(CalendarSafetyCase):
 		)
 		before = tuple(event.get(f) for f in fields)
 		with fake_graph(lambda *_: Response(500)) as calls:
-			for destination, tick in ((OTHER, 0), (OTHER, 1), (None, 0)):
+			for destination, tick in ((self.other_name, 0), (self.other_name, 1), (None, 0)):
 				event.reload()
 				event.custom_microsoft_calendar = destination
 				event.custom_sync_with_microsoft_calendar = tick
@@ -403,7 +407,7 @@ class TestOwnerApproval(CalendarSafetyCase):
 		event = self._event_for("reply")
 		with fake_graph(lambda *_: Response(500)) as calls:
 			with self.assertRaises(frappe.PermissionError):
-				microsoft_meetings.create_meeting(OTHER, "Meeting", "2027-01-02 10:00:00")
+				microsoft_meetings.create_meeting(self.other_name, "Meeting", "2027-01-02 10:00:00")
 			with self.assertRaises(frappe.PermissionError):
 				microsoft_rsvp.respond_to_event(event.name, "accept")
 		self.assertFalse(calls)
@@ -427,7 +431,7 @@ class TestDelayedWork(CalendarSafetyCase):
 			frappe.db.set_value("Microsoft Calendar", CALENDAR, "microsoft_account_id", "new-oid")
 			calendar._unlink_events_of_previous_account(CALENDAR)
 			self.assertFalse(sync.delete_event_in_graph(**job))
-			frappe.db.set_value("Microsoft Calendar", CALENDAR, "microsoft_account_id", "synthetic-owner")
+			frappe.db.set_value("Microsoft Calendar", CALENDAR, {"microsoft_account_id": "synthetic-owner", "ms_calendar_id": "default"})
 			calendar._unlink_events_of_previous_account(CALENDAR)
 			self.assertNotEqual(binding.identity(self.calendar.reload()), self.connection)
 			self.assertFalse(sync.delete_event_in_graph(**job))
@@ -456,7 +460,7 @@ class TestDelayedWork(CalendarSafetyCase):
 			("Event", "custom_sync_with_microsoft_calendar", 0),
 			("Event", "custom_pulled_from_microsoft", 1),
 			("Event", "owner", "Guest"),
-			("Event", "custom_microsoft_calendar", OTHER),
+			("Event", "custom_microsoft_calendar", self.other_name),
 			("Event", "custom_microsoft_event_id", "another"),
 			("Microsoft Calendar", "authorized", 0),
 			("Microsoft Calendar", "enabled", 0),
@@ -486,7 +490,7 @@ class TestDelayedWork(CalendarSafetyCase):
 			doctype="Microsoft Calendar", account_name=CALENDAR, authorized=1, enabled=1,
 			user="Administrator", push_to_microsoft_calendar=1,
 		).insert()
-		frappe.db.set_value("Microsoft Calendar", CALENDAR, "microsoft_account_id", "synthetic-owner")
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, {"microsoft_account_id": "synthetic-owner", "ms_calendar_id": "default"})
 		with fake_graph(lambda *_: Response(204)) as calls:
 			self.assertFalse(sync.delete_event_in_graph(**job))
 			self.assertFalse(calls)
@@ -565,7 +569,7 @@ class TestScopedPull(CalendarSafetyCase):
 		self.queue.reset_mock()
 		first = self._mirror(self.calendar, "shared", subject="First")
 		self.assertEqual(self._page(other, [ms_event("shared", subject="Second")]), (1, 0))
-		second = frappe.get_doc("Event", {"custom_microsoft_calendar": OTHER, "custom_microsoft_event_id": "shared"})
+		second = frappe.get_doc("Event", {"custom_microsoft_calendar": self.other_name, "custom_microsoft_event_id": "shared"})
 		self.assertNotEqual(first.name, second.name)
 		self.assertEqual(second.owner, other.user)
 		self.assertEqual(second.subject, "Second")
@@ -907,7 +911,7 @@ class TestScopedPull(CalendarSafetyCase):
 				self.assertTrue(event.reload().custom_microsoft_pending_changes)
 				frappe.db.rollback(save_point="stale_import")
 		remote = ms_event("edit", isOrganizer=True, **{"@odata.etag": "version"})
-		with fake_graph(lambda m, *_: Response(200, remote if m == "GET" else {"id": "edit"})) as calls:
+		with fake_graph(lambda m, *_: Response(200, remote if m == "GET" else {"id": "edit", "subject": "Owner edit"})) as calls:
 			self.assertEqual(sync._push_pending_imported_events(self.calendar), 1)
 			self.assertEqual([m for m, *_ in calls], ["GET", "PATCH"])
 			self.assertEqual(calls[-1][2]["json"], {"subject": "Owner edit"})

@@ -59,6 +59,16 @@ def ms_attendee(name, address, response="none", kind="required"):
 class SyncTestCase(BaseTestCase):
 	def setUp(self):
 		super().setUp()
+		# Reservations commit independently. Clean up only attempts created
+		# here, including after assertion failures and test transaction rollback.
+		reserve = sync.intent.reserve
+
+		def reserve_fixture(event, connection):
+			transaction_id = reserve(event, connection)
+			self.addCleanup(sync.intent.retire, event.name, transaction_id)
+			return transaction_id
+
+		self.enterContext(patch.object(sync.intent, "reserve", reserve_fixture))
 		self._cleanup_events()
 		if frappe.db.exists("Microsoft Calendar", CALENDAR):
 			frappe.delete_doc("Microsoft Calendar", CALENDAR, force=True, ignore_permissions=True)
@@ -73,7 +83,7 @@ class SyncTestCase(BaseTestCase):
 				"push_to_microsoft_calendar": 0,
 			}
 		).insert(ignore_permissions=True)
-		frappe.db.set_value("Microsoft Calendar", CALENDAR, "microsoft_account_id", "synthetic-owner")
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, {"microsoft_account_id": "synthetic-owner", "ms_calendar_id": "default"})
 		self.calendar.reload()
 
 	def tearDown(self):
@@ -672,7 +682,7 @@ class TestEventSaveOffRequest(SyncTestCase):
 			event.subject = "Edited again while queued"
 			event.save()
 		remote = {"id": "ms-late", "subject": "Local meeting", "@odata.etag": "v1"}
-		with patch.object(graph, "graph_request", side_effect=[remote, {"id": "ms-late"}]) as mocked:
+		with patch.object(graph, "graph_request", side_effect=[remote, {"id": "ms-late", "subject": event.subject}]) as mocked:
 			sync.patch_event_in_graph(**job)
 
 		self.assertEqual([call.args[0] for call in mocked.call_args_list], ["GET", "PATCH"])
@@ -892,7 +902,7 @@ class TestPush(SyncTestCase):
 		frappe.db.set_value("Microsoft Calendar", CALENDAR, "last_sync", add_to_date(now_datetime(), hours=-1))
 		self._enable_push()
 		remote = {"id": "ms-edited", "@odata.etag": "v1", "subject": "Local meeting"}
-		with patch.object(graph, "graph_request", side_effect=[remote, {"id": "ms-edited"}]) as mocked, patch.object(
+		with patch.object(graph, "graph_request", side_effect=[remote, {"id": "ms-edited", "subject": event.subject}]) as mocked, patch.object(
 			frappe.db, "commit"
 		):
 			pushed = sync._push(self.calendar)

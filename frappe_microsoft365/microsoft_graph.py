@@ -9,7 +9,7 @@ See docs/graph-api-reference.md for the verified endpoint/permission contract.
 
 import math
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from http import cookiejar
@@ -124,6 +124,10 @@ class MsGraphError(frappe.ValidationError):
 	pass
 
 
+class MsGraphDisabled(MsGraphError):
+	"""Refused before dispatch because the global integration switch is off."""
+
+
 class MsGraphResyncRequired(MsGraphError):
 	"""Graph invalidated our delta token (410 Gone). The caller must restart from a full sync."""
 
@@ -196,6 +200,30 @@ MULTI_TENANT_AUTHORITIES = ("", "common", "organizations", "consumers")
 
 # --- settings helpers ----------------------------------------------------------------
 
+def independent_db():
+	"""Separate from both the caller's REPEATABLE READ snapshot and its commit hooks."""
+	from frappe.database import get_db
+
+	conf = frappe.conf
+	return get_db(
+		socket=conf.db_socket, host=conf.db_host, port=conf.db_port,
+		user=conf.db_user or conf.db_name, password=conf.db_password, cur_db_name=conf.db_name,
+	)
+
+
+def integration_enabled():
+	"""Read committed settings without holding the global switch across HTTP or retry waits."""
+	with closing(independent_db()) as db:
+		rows = db.sql("select value from `tabSingles` where doctype=%s and field=%s",
+			("Microsoft Settings", "enabled"))
+	return len(rows) == 1 and str(rows[0][0]) == "1"
+
+
+def require_enabled():
+	if not integration_enabled():
+		raise MsGraphDisabled(_("Microsoft 365 integration is disabled. Enable it in Microsoft Settings."))
+
+
 def _settings_doc():
 	"""The Microsoft Settings single, WITHOUT the enabled check (pure config reads)."""
 	return frappe.get_cached_doc("Microsoft Settings")
@@ -205,7 +233,7 @@ def get_settings():
 	"""Settings for LIVE operations — requires the integration to be enabled."""
 	s = _settings_doc()
 	if not s.enabled:
-		frappe.throw(_("Microsoft 365 integration is disabled. Enable it in Microsoft Settings."), MsGraphError)
+		frappe.throw(_("Microsoft 365 integration is disabled. Enable it in Microsoft Settings."), MsGraphDisabled)
 	return s
 
 
@@ -381,7 +409,10 @@ def exchange_code(code):
 	"""Exchange an authorization code for tokens (confidential client, no PKCE)."""
 	settings = get_settings()
 	scopes = get_scopes(settings)
-	result = _msal_app(settings).acquire_token_by_authorization_code(
+	require_enabled()
+	app = _msal_app(settings)
+	require_enabled()
+	result = app.acquire_token_by_authorization_code(
 		code, scopes=scopes, redirect_uri=get_redirect_uri(settings)
 	)
 	_raise_on_token_error(result)
@@ -417,7 +448,11 @@ def _record_authorized_scopes(scopes):
 
 def refresh_tokens(refresh_token):
 	settings = get_settings()
-	result = _msal_app(settings).acquire_token_by_refresh_token(refresh_token, scopes=get_scopes(settings))
+	require_enabled()
+	app = _msal_app(settings)
+	scopes = get_scopes(settings)
+	require_enabled()
+	result = app.acquire_token_by_refresh_token(refresh_token, scopes=scopes)
 	_raise_on_token_error(result)
 	return result
 
@@ -599,7 +634,7 @@ def _stored_token(name):
 		frappe.throw(_("Microsoft Calendar {0} does not exist.").format(name), MsGraphError)
 	if not row.authorized:
 		# A connection that is not authorised is never called, whatever is left in storage: that
-		# is what stops a dead grant being retried every fifteen minutes, and what makes
+		# is what stops a dead grant being retried on every poll, and what makes
 		# Disconnect final.
 		if row.get("authorization_error"):
 			frappe.throw(
@@ -822,9 +857,11 @@ def get_app_access_token():
 			# A rotated encryption key leaves an unreadable entry; fall through and mint anew.
 			pass
 
+	require_enabled()
 	app = msal.ConfidentialClientApplication(
 		client_id, client_credential=secret, authority=f"https://login.microsoftonline.com/{tenant}"
 	)
+	require_enabled()
 	result = app.acquire_token_for_client(scopes=[APP_GRAPH_SCOPE])
 	if not result or "access_token" not in result:
 		err = (result or {}).get("error_description") or (result or {}).get("error") or "unknown error"
@@ -871,6 +908,14 @@ class _RefuseCookies(cookiejar.DefaultCookiePolicy):
 		return False
 
 
+class _EnabledAdapter(HTTPAdapter):
+	"""Redirects and pre-authorized upload ranges can bypass graph_request."""
+
+	def send(self, request, **kwargs):
+		require_enabled()
+		return super().send(request, **kwargs)
+
+
 def _graph_session():
 	"""The pooled HTTPS session for this process, built on first use.
 
@@ -889,7 +934,7 @@ def _graph_session():
 		# Session also keeps a cookie jar, and Graph setting one affinity cookie would replay it
 		# across tenants. Graph v1.0 authenticates purely by token, so it needs no cookies.
 		session.cookies.set_policy(_RefuseCookies())
-		adapter = HTTPAdapter(pool_connections=POOL_CONNECTIONS, pool_maxsize=POOL_MAXSIZE)
+		adapter = _EnabledAdapter(pool_connections=POOL_CONNECTIONS, pool_maxsize=POOL_MAXSIZE)
 		session.mount("https://", adapter)
 		# requests.Session mounts a plain-HTTP adapter by default. Nothing this session talks to
 		# is reachable over plain HTTP — Graph, and the HTTPS upload URLs SharePoint hands out —
@@ -908,6 +953,8 @@ def _http_request(method, url, **kwargs):
 	"""
 	if urlsplit(url or "").scheme.lower() != "https":
 		frappe.throw(_("Refusing to call Microsoft over anything but HTTPS."), MsGraphError)
+	if method.upper() == "POST" and urlsplit(url).path.endswith("/me/events"):
+		kwargs["allow_redirects"] = False
 	return _graph_session().request(method, url, **kwargs)
 
 
@@ -999,6 +1046,7 @@ def graph_request(
 	# Checked before the token is resolved: a refused URL should not even cost a refresh.
 	url = graph_url(path)
 	_raise_if_paused(name)
+	require_enabled()
 	token = _token_for(name)
 	req_headers = {"Authorization": f"Bearer {token}"}
 	if headers:
@@ -1008,9 +1056,13 @@ def graph_request(
 		kwargs["data"] = data
 	else:
 		kwargs["json"] = json
+	require_enabled()
 	resp = _http_request(method, url, **kwargs)
 	# A body that was a stream has already been consumed, so that one can never be replayed.
-	replayable = not hasattr(data, "read")
+	# Only explicit refusals allow another creation request. Reuse the same
+	# transactionId after a 401 or 429. A 503 can follow provider acceptance.
+	creating = method.upper() == "POST" and urlsplit(url).path.endswith("/me/events")
+	replayable = not hasattr(data, "read") and (not creating or resp.status_code in (401, 429))
 
 	if resp.status_code == 401 and not _retried and replayable:
 		# Force refresh then retry once. Dropping the cached token is half of the force: without
@@ -1048,6 +1100,7 @@ def graph_request(
 			)
 		except MsGraphThrottled as e:
 			e.retry_after = wait
+			e.refused = resp.status_code == 429
 			raise
 
 	if resp.status_code == 410:

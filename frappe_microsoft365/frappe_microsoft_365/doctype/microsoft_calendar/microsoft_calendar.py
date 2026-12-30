@@ -9,7 +9,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils import add_to_date, get_datetime, get_url_to_form, now_datetime
 
-from frappe_microsoft365 import doctor
+from frappe_microsoft365 import calendar_binding, doctor
 from frappe_microsoft365 import microsoft_graph as graph
 
 #: An authorize link that is never followed should not stay usable forever.
@@ -57,6 +57,12 @@ ACCOUNT_SYNC_STATE = {
 
 
 class MicrosoftCalendar(Document):
+	def before_rename(self, old, new, merge=False):
+		# Existing proofs include this record's name. A merge could also move
+		# links into somebody else's mailbox.
+		if merge or self.microsoft_account_id or frappe.db.exists("Event", {"custom_microsoft_calendar": old}):
+			frappe.throw(_("A connected Microsoft Calendar cannot be renamed or merged."))
+
 	def before_insert(self):
 		if not self.user:
 			self.user = frappe.session.user
@@ -205,7 +211,7 @@ def callback(
 				_("This sign-in link has expired. Click Authorize again.")
 			)
 
-		if not doc.meta.has_field("sync_generation"):
+		if not calendar_binding.has_generation(doc):
 			raise MicrosoftAuthError(_("Update the Microsoft Calendar schema before connecting a mailbox."))
 		result = graph.exchange_code(code)
 		previous = doc
@@ -440,14 +446,13 @@ def _fill_account_details(calendar_name, me=None):
 	if email:
 		updates["microsoft_user_email"] = email
 	# default calendar
-	doc = frappe.get_doc("Microsoft Calendar", calendar_name)
-	if not doc.ms_calendar_id:
+	doc = frappe.get_doc("Microsoft Calendar", calendar_name, for_update=True)
+	if not doc.ms_calendar_id and me.get("id") and me["id"].lower() == (doc.microsoft_account_id or "").lower():
 		cals = graph.graph_request("GET", "/me/calendars?$select=id,name,isDefaultCalendar", calendar_name)
-		default = next((c for c in cals.get("value", []) if c.get("isDefaultCalendar")), None) \
-			or (cals.get("value") or [None])[0]
-		if default:
-			updates["ms_calendar_id"] = default["id"]
-			updates["ms_calendar_name"] = default.get("name")
+		defaults = [c for c in cals.get("value", []) if c.get("isDefaultCalendar") is True]
+		if len(defaults) == 1 and not cals.get("@odata.nextLink"):
+			default = defaults[0]
+			calendar_binding.record_default(doc, default.get("id"), default.get("name"))
 	if updates:
 		frappe.db.set_value("Microsoft Calendar", calendar_name, updates)
 

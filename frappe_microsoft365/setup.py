@@ -154,10 +154,10 @@ def create_event_custom_fields(only_definitions=False):
 				# Sync is meaningless without knowing which connection to sync through, and
 				# without this the Event saves happily and then does nothing at all.
 				"mandatory_depends_on": "eval:doc.custom_sync_with_microsoft_calendar",
-				# Two scheduled jobs filter tabEvent by this column every 15 minutes — the push
+				# Two scheduled jobs filter tabEvent by this column — the push
 				# looking for events to send, the artifacts job for meetings whose files may
 				# have landed — and EXPLAIN reported `type: ALL` for both: a full scan of every
-				# Event on the site, twice a quarter hour, forever.
+				# Event on the site, on each poll, forever.
 				#
 				# This is the only narrow column either query has. Everything else they filter
 				# on is a checkbox or a small integer, and an index over two or three distinct
@@ -187,7 +187,7 @@ def create_event_custom_fields(only_definitions=False):
 				# Microsoft documents no maximum for `id`, so any fixed width is a judgement.
 				# Small Text would remove the ceiling but cannot be indexed, and this column is
 				# looked up once per pulled event: unindexed that is a full scan of tabEvent
-				# per event, 50 per delta batch, every 15 minutes. 768 is the widest a utf8mb4
+				# per event, 50 per delta batch, every 5 minutes. 768 is the widest a utf8mb4
 				# column can be and still carry an index (InnoDB's 3072-byte key limit), so it
 				# buys 5x headroom over observed ids without giving up the lookup.
 				"length": 768,

@@ -119,7 +119,7 @@ move between versions.
 | `frappe.generate_hash(length=)` | yes | yes | OAuth state |
 | `frappe.scrub` | yes | yes | lock file name |
 | `create_custom_fields(fields, ignore_validate=True)` | yes | yes | `after_migrate` |
-| `scheduler_events` `cron` | yes | yes | 15-minute sync |
+| `scheduler_events` `cron` | yes | yes | 5-minute calendar sync and 15-minute meeting artifact checks |
 | `Desk User` role | yes (Google Calendar uses it) | yes | doctype permissions |
 
 Runtime libraries the app relies on transitively — `filelock`, `python-dateutil`, `requests` —

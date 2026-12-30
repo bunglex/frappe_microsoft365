@@ -32,7 +32,7 @@ class RsvpTestCase(BaseTestCase):
 				"push_to_microsoft_calendar": 1,
 			}
 		).insert(ignore_permissions=True)
-		frappe.db.set_value("Microsoft Calendar", CALENDAR, "microsoft_account_id", "mock-oid")
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, {"microsoft_account_id": "mock-oid", "ms_calendar_id": "default"})
 		self.calendar.reload()
 		# An invitation as the pull leaves it: mirrored from Outlook, not yet answered.
 		with patch.dict(frappe.flags, in_microsoft_sync=True):

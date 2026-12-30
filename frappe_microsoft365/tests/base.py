@@ -13,7 +13,13 @@ class BaseTestCase(_FrappeTestCase):
 		super().setUp()
 		# Tokens and throttling pauses are request-local, and a test run is one long request:
 		# a 429 answered in one test would otherwise pause that calendar for every test after it.
+		from unittest.mock import patch
+
 		from frappe_microsoft365 import microsoft_graph
+
+		# Mock the separately committed switch like the provider. Never enable
+		# the site's real integration from a test that can commit or roll back.
+		self.enterContext(patch.object(microsoft_graph, "integration_enabled", return_value=True))
 
 		microsoft_graph.clear_token_cache()
 		self.addCleanup(microsoft_graph.clear_token_cache)

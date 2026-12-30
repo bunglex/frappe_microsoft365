@@ -99,7 +99,7 @@ class TestImportedEditing(SyncTestCase):
         with patch.object(
             graph,
             "graph_request",
-            side_effect=[self.remote, {"id": self.ms_id}],
+            side_effect=[self.remote, {"id": self.ms_id, "subject": "Local title"}],
         ) as request:
             self.assertTrue(
                 sync._patch_imported_event(
@@ -262,7 +262,7 @@ class TestImportedEditing(SyncTestCase):
         with (
             patch.object(
                 graph, "graph_request",
-                side_effect=[self.remote, {"id": self.ms_id}],
+                side_effect=[self.remote, {"id": self.ms_id, "subject": "Scheduled update"}],
             ) as request,
             patch.object(frappe.db, "commit"),
         ):
@@ -308,7 +308,7 @@ class TestImportedEditing(SyncTestCase):
         with (
             patch.object(
                 graph, "graph_request",
-                side_effect=[self.remote, {"id": self.ms_id}],
+                side_effect=[self.remote, {"id": self.ms_id, "subject": "Retry this update"}],
             ),
             patch.object(frappe.db, "commit"),
         ):
@@ -480,7 +480,7 @@ class TestImportedEditing(SyncTestCase):
         remote["location"] = {"displayName": "New Outlook location"}
 
         with patch.object(
-            graph, "graph_request", side_effect=[remote, {"id": self.ms_id}]
+            graph, "graph_request", side_effect=[remote, {"id": self.ms_id, "subject": "Local title"}]
         ) as request:
             self.assertTrue(
                 sync._patch_imported_event(
@@ -674,7 +674,7 @@ class TestImportedEditing(SyncTestCase):
         )
 
         with patch.object(
-            graph, "graph_request", side_effect=[remote, {"id": self.ms_id}]
+            graph, "graph_request", side_effect=[remote, {"id": self.ms_id, "subject": "Local title"}]
         ) as request:
             self.assertTrue(
                 sync._patch_imported_event(self.calendar, self.event)

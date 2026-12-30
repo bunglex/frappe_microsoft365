@@ -242,7 +242,7 @@ class TestDeadGrant(ConnectionTestCase):
 
 	def test_the_scheduler_and_the_sync_leave_a_dead_connection_alone(self):
 		cal = self._calendar(expired=True)
-		frappe.db.set_value("Microsoft Calendar", cal, "microsoft_account_id", "expired-account")
+		frappe.db.set_value("Microsoft Calendar", cal, {"microsoft_account_id": "expired-account", "ms_calendar_id": "default"})
 		with (
 			self._msal(refresh_result=DEAD_GRANT) as msal,
 			patch.object(graph, "_http_request") as http,
@@ -411,7 +411,7 @@ class TestPushStopsWhenThrottled(ConnectionTestCase):
 			patch.object(sync.background, "health", return_value=HEALTHY_QUEUE),
 			patch.object(frappe, "enqueue"),
 		):
-			frappe.db.set_value("Microsoft Calendar", cal, "microsoft_account_id", "mock-oid")
+			frappe.db.set_value("Microsoft Calendar", cal, {"microsoft_account_id": "mock-oid", "ms_calendar_id": "default"})
 			frappe.set_user(self.user)
 			try:
 				for i in range(3):

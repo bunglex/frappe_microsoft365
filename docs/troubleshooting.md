@@ -1180,8 +1180,8 @@ Two different findings.
 **Not registered** — the scheduled jobs are not on this site at all. `bench --site <site> migrate`
 registers them.
 
-**Stopped running** — they are registered, they are supposed to run every 15 minutes, and the last
-run was much longer ago. This is the most honest signal available, because it measures the thing
+**Stopped running** means a registered job has missed its expected runs. Calendar sync runs
+every 5 minutes and meeting artifacts are checked every 15 minutes. This is the most honest signal available, because it measures the thing
 itself rather than its preconditions: a job that should run four times an hour and last ran
 yesterday is not running, whatever the scheduler setting, Redis and the worker count claim.
 

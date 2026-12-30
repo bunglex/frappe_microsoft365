@@ -83,7 +83,7 @@ def respond_to_event(event: str, response: str, comment: str | None = None, send
 		graph.graph_request("POST", f"/me/events/{quote(ms_id, safe='')}/{segment}", calendar_name, json=body)
 
 	# Reflect the reply locally straight away. The next delta pull carries the same value
-	# back from Graph, but that is up to fifteen minutes off and the user just clicked the
+	# back from Graph, but that is normally up to five minutes off and the user just clicked the
 	# button. update_modified=False keeps the sync's dirty-check honest: bumping `modified`
 	# is what makes the push step re-patch an event forever.
 	frappe.db.set_value(

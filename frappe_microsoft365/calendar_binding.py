@@ -17,17 +17,68 @@ def digest(*values):
 
 def identity(calendar):
 	"""Stable over refresh. A new record or a switch, including A → B → A, breaks the chain."""
+	provider_id = calendar.get("ms_calendar_id")
+	if not isinstance(provider_id, str) or not provider_id.strip():
+		return None
+	return _identity(calendar, provider_id)
+
+
+def has_generation(calendar):
+	return calendar.meta.has_field("sync_generation") and "sync_generation" in vars(calendar)
+
+
+def _identity(calendar, provider_id):
 	account = (calendar.get("microsoft_account_id") or "").strip()
-	if not account or not calendar.user or not calendar.creation or not calendar.meta.has_field("sync_generation"):
+	# Cached metadata may describe a column missing from the actual row.
+	if not account or not calendar.user or not calendar.creation or not has_generation(calendar):
 		return None
 	return digest(
-		calendar.name, calendar.user, account.lower(), calendar.get("ms_calendar_id") or "",
+		calendar.name, calendar.user, account.lower(), provider_id,
 		str(calendar.creation), calendar.get("sync_generation") or "",
 	)
 
 
+def record_default(calendar, provider_id, label):
+	"""Upgrade only verified old default-calendar stamps, with the calendar under lock.
+
+	An opaque ID cannot tell us which calendar issued it. Only the existing proof
+	for this record, account, generation, owner, ID and origin can be upgraded.
+	Unstamped legacy links still need the original legacy checks in matches().
+	"""
+	if calendar.ms_calendar_id or not provider_id:
+		return
+	previous = _identity(calendar, "")
+	calendar.ms_calendar_id = provider_id
+	current = identity(calendar)
+	if not previous or not current:
+		frappe.throw(_("Verify the Microsoft account before recording the default calendar."))
+	frappe.db.savepoint("m365_default")
+	try:
+		frappe.db.set_value("Microsoft Calendar", calendar.name, {
+			"ms_calendar_id": provider_id, "ms_calendar_name": label,
+		})
+		for event in frappe.qb.get_query(
+			"Event", filters={"custom_microsoft_calendar": calendar.name, "owner": calendar.user},
+			fields=["name", "custom_microsoft_sync_state", "custom_microsoft_event_id",
+				"custom_pulled_from_microsoft"], for_update=True,
+		).run(as_dict=True):
+			stored = state(event)
+			key = event.custom_microsoft_event_id
+			imported = bool(cint(event.custom_pulled_from_microsoft))
+			if key and stored and stored.get("_binding") == digest(previous, key, imported):
+				stored["_binding"] = digest(current, key, imported)
+				frappe.db.set_value(
+					"Event", event.name, "custom_microsoft_sync_state",
+					json.dumps(stored, sort_keys=True), update_modified=False,
+				)
+	except Exception:
+		frappe.db.rollback(save_point="m365_default")
+		raise
+
+
 def stamp(calendar, ms_id, imported):
-	return digest(identity(calendar), ms_id, bool(cint(imported)))
+	connection = identity(calendar)
+	return digest(connection, ms_id, bool(cint(imported))) if connection else None
 
 
 def state(event):

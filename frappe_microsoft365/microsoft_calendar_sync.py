@@ -74,6 +74,7 @@ from frappe.utils import (
 
 from frappe_microsoft365 import background, calendar_binding as binding
 from frappe_microsoft365 import microsoft_graph as graph
+from frappe_microsoft365.frappe_microsoft_365.doctype.microsoft_creation_intent import microsoft_creation_intent as intent
 from frappe_microsoft365.microsoft_graph import (
 	MsGraphError,
 	MsGraphNotFound,
@@ -348,7 +349,7 @@ def sync_all():
 			queued.append(name)
 		else:
 			# Already in flight from a previous tick, or the queue would not take it. Either
-			# way this calendar is somebody else's problem for the next fifteen minutes.
+			# way this calendar is somebody else's problem for the next five minutes.
 			skipped.append(name)
 	return {"queued": queued, "skipped": skipped}
 
@@ -886,13 +887,26 @@ def _pull_bound(doc):
 	# separately for every incoming event meant 500 round trips for a 500-event page, all of
 	# them answering a question the database can answer in a single indexed read.
 	existing_map = _existing_event_map(doc, (ev.get("id") for ev in items))
+	renewing = bool(round_window_end and doc.delta_link)
+	if renewing:
+		# Pages from this response can arrive in either order. A contradictory
+		# renewal must not delete and then recreate the same appointment.
+		for ev in items:
+			if ev.get("id") and not _is_removed(ev):
+				for confirmed_id in _confirmed_ids(ev):
+					existing_map.seen[confirmed_id] = round_window_end
 
 	frappe.flags.in_microsoft_sync = True
 	upserted = removed = 0
 	failed = []
 	try:
 		for index, ev in enumerate(items):
-			ev = items[index] = _prepare_event(doc, ev, existing_map)
+			if round_window_end and _is_removed(ev) and existing_map.seen.get(ev.get("id")) == round_window_end:
+				raise MsGraphError(_("Conflicting Outlook window changes. The sync link was retained."))
+			ev = items[index] = _prepare_event(doc, ev, existing_map, renewing=renewing)
+			if round_window_end and not _is_removed(ev):
+				for confirmed_id in _confirmed_ids(ev):
+					existing_map.seen[confirmed_id] = round_window_end
 			frappe.db.savepoint("m365_pull_event")
 			try:
 				outcome = _upsert_event(doc, ev, existing_map, prepared=True)
@@ -927,7 +941,7 @@ def _pull_bound(doc):
 			removed += _settle_unseen_mirrors(
 				doc, round_window_end, round_window_start
 			)
-		removed += _finish_page(doc)
+		removed += _finish_page(doc, round_window_end)
 		updates = {"delta_link": delta_link}
 		if round_window_end:
 			updates["delta_window_end"] = round_window_end
@@ -939,7 +953,7 @@ def _pull_bound(doc):
 			updates.update(_window_state_fields("delta_next", None, None))
 		frappe.db.set_value("Microsoft Calendar", doc.name, updates, update_modified=False)
 	elif next_link and resumable:
-		removed += _finish_page(doc)
+		removed += _finish_page(doc, round_window_end)
 		if next_link == path:
 			# Graph handed back the very page this run started from, so carrying on from it would
 			# read the same pages forever. Said out loud rather than repeated in silence.
@@ -976,9 +990,9 @@ def _pull_bound(doc):
 	return upserted, removed
 
 
-def _finish_page(doc):
+def _finish_page(doc, round_key=None):
 	"""No checkpoint before reconciliation, including old-window and series removals."""
-	removed = _settle_our_series(doc)
+	removed = _settle_our_series(doc, round_key)
 	binding.check_incoming(doc)
 	if doc.flags.held_changes:
 		raise MsGraphError(_("Local edits await review. The Outlook sync link was retained."))
@@ -994,11 +1008,24 @@ def _has_event_field(fieldname):
 	return frappe.get_meta("Event").has_field(fieldname)
 
 
+def _has_round_fields():
+	return _has_event_field("custom_microsoft_seen_in_round") and _has_event_field("custom_microsoft_orphaned")
+
+
+def _confirmed_ids(ev):
+	"""A live occurrence also witnesses the series it belongs to."""
+	yield ev["id"]
+	if ev.get("seriesMasterId"):
+		yield ev["seriesMasterId"]
+
+
 def _mark_seen(doc, items, round_key):
-	"""Only mark mirrors which are still eligible on this connection."""
-	if not (_has_event_field("custom_microsoft_seen_in_round") and _has_event_field("custom_microsoft_orphaned")):
+	"""Keep positive evidence across resumed pages, for either Event origin."""
+	if not _has_round_fields():
 		return
-	mapping = _existing_event_map(doc, (ev.get("id") for ev in items if not _is_removed(ev)))
+	mapping = _existing_event_map(doc, (
+		ms_id for ev in items if not _is_removed(ev) for ms_id in _confirmed_ids(ev)
+	))
 	names = [name for name in mapping.values() if name not in mapping.unticked]
 	for start in range(0, len(names), PREFETCH_CHUNK):
 		frappe.db.sql(
@@ -1006,7 +1033,7 @@ def _mark_seen(doc, items, round_key):
 			update `tabEvent`
 			set custom_microsoft_seen_in_round = %(round)s, custom_microsoft_orphaned = 0
 			where name in %(names)s and custom_microsoft_calendar = %(calendar)s and owner = %(user)s
-				and custom_pulled_from_microsoft = 1 and custom_sync_with_microsoft_calendar = 1
+				and custom_sync_with_microsoft_calendar = 1
 			""",
 			{"round": round_key, "names": tuple(names[start : start + PREFETCH_CHUNK]),
 			 "calendar": doc.name, "user": doc.user},
@@ -1033,30 +1060,17 @@ def _drain_previous_round(doc, link, round_key=None):
 	gone = [ev for ev in items if _is_removed(ev)]
 	existing_map = _existing_event_map(doc, (ev.get("id") for ev in gone))
 
-	if round_key and _has_event_field("custom_microsoft_seen_in_round"):
-		confirmed = frappe.get_all(
-			"Event",
-			filters={
-				"custom_microsoft_calendar": doc.name,
-				"custom_pulled_from_microsoft": 1,
-				"custom_microsoft_seen_in_round": round_key,
-			},
-			pluck="custom_microsoft_event_id",
-		)
-
-		confirmed = set(confirmed)
-
-		# The new full read takes precedence over old-window
-		# deletion notifications for appointments it confirmed.
-		gone = [
-			ev for ev in gone
-			if ev.get("id") not in confirmed
-		]
+	if round_key and existing_map:
+		if not _has_round_fields():
+			raise MsGraphError(_("Cannot verify the new Outlook window. The sync link was retained."))
+		# A move out of the old window can look like a deletion. Use the
+		# locked, connection-verified rows from the new read, including earlier pages.
+		gone = [ev for ev in gone if existing_map.seen.get(ev.get("id")) != round_key]
 	removed = 0
 	frappe.flags.in_microsoft_sync = True
 	try:
 		for index, ev in enumerate(gone):
-			ev = gone[index] = _prepare_event(doc, ev, existing_map)
+			ev = gone[index] = _prepare_event(doc, ev, existing_map, previous_window=True)
 			try:
 				if _upsert_event(doc, ev, existing_map, prepared=True) == "deleted":
 					removed += 1
@@ -1104,7 +1118,7 @@ def _settle_unseen_mirrors(doc, round_key, window_start=None):
 	other records may link to these Events. Deleting them is the admin's choice, made with
 	Microsoft Settings' "Delete events missing from Outlook". Returns how many were deleted.
 	"""
-	if not (_has_event_field("custom_microsoft_seen_in_round") and _has_event_field("custom_microsoft_orphaned")):
+	if not _has_round_fields():
 		return 0
 
 	binding.check_incoming(doc)
@@ -1170,24 +1184,29 @@ class _EventMap(dict):
 		super().__init__()
 		self.connection = binding.identity(doc)
 		self.unticked = set()
+		self.seen = {}
+		self.local_ids = set()
 
 
 def _scoped_event_query(calendar_name, ms_ids):
 	"""Read current links without locking every other candidate on this calendar."""
+	filters = {"custom_microsoft_event_id": ["in", ms_ids]}
+	if calendar_name is not None:
+		filters["custom_microsoft_calendar"] = calendar_name
+	fields = [
+		"name", "creation", "owner", "custom_microsoft_calendar", "custom_microsoft_event_id",
+		"custom_sync_with_microsoft_calendar", "custom_microsoft_sync_state", "custom_pulled_from_microsoft",
+	]
+	if _has_event_field("custom_microsoft_seen_in_round"):
+		fields.append("custom_microsoft_seen_in_round")
 	query = frappe.qb.get_query(
-		"Event",
-		filters={"custom_microsoft_calendar": calendar_name, "custom_microsoft_event_id": ["in", ms_ids]},
-		fields=[
-			"name", "creation", "owner", "custom_microsoft_calendar", "custom_microsoft_event_id",
-			"custom_sync_with_microsoft_calendar", "custom_microsoft_sync_state", "custom_pulled_from_microsoft",
-		],
-		for_update=True,
+		"Event", filters=filters, fields=fields, for_update=True,
 	)
 	if frappe.db.db_type == "mariadb":
 		# InnoDB locks rows scanned by FOR UPDATE even if another predicate
 		# rejects them. A calendar-index scan can block the owner's opt-out of
 		# the *next* Event throughout this one's network call. Use the existing
-		# search index defined in setup.py, retaining both scope predicates.
+		# search index defined in setup.py, retaining the requested scope.
 		query = query.force_index(frappe.db.get_index_name(["custom_microsoft_event_id"]))
 	return query
 
@@ -1205,6 +1224,9 @@ def _existing_event_map(doc, ms_ids):
 				raise MsGraphError(_("Ambiguous Outlook appointment links. Review duplicates before continuing."))
 			binding.check_event(row, doc)
 			mapping[ms_id] = row.name
+			mapping.seen[ms_id] = row.get("custom_microsoft_seen_in_round")
+			if not row.custom_pulled_from_microsoft:
+				mapping.local_ids.add(ms_id)
 			if not cint(row.custom_sync_with_microsoft_calendar):
 				mapping.unticked.add(row.name)
 	return mapping
@@ -1457,7 +1479,7 @@ def _event_details(calendar_name, ms_id, series_id=None):
 	return remote
 
 
-def _prepare_event(doc, ev, existing_map):
+def _prepare_event(doc, ev, existing_map, *, previous_window=False, renewing=False):
 	"""Resolve partial deltas only for the page's original connection."""
 	if not isinstance(existing_map, _EventMap) or existing_map.connection != binding.identity(doc):
 		raise MsGraphError(_("The calendar page belongs to a different connection."))
@@ -1471,10 +1493,16 @@ def _prepare_event(doc, ev, existing_map):
 
 	removed = _is_removed(ev)
 	if removed:
-		if not (
-			existing and doc.get("sync_history_mode") == "Fixed Start Date"
+		# A resumed full read can predate local round stamps. An old-window
+		# removal alone does not prove that the appointment was deleted.
+		verify_local = previous_window and ms_id in existing_map.local_ids
+		# On renewal an early tombstone can precede a live result on a page
+		# that will only arrive after a restart. Check it before any deletion.
+		verify_window = (
+			(renewing or doc.get("sync_history_mode") == "Fixed Start Date")
 			and ev.get("@removed") and not ev.get("isCancelled")
-		):
+		)
+		if not existing or not (verify_local or verify_window):
 			return ev
 	elif ev.get("type") == "seriesMaster" or (_IMPORT_FIELDS.issubset(ev) and _usable_details(ev)):
 		return ev
@@ -1484,7 +1512,7 @@ def _prepare_event(doc, ev, existing_map):
 	except (MsGraphThrottled, graph.MsGraphAuthorizationLost):
 		raise
 	except MsGraphError as exc:
-		# Only an explicit tombstone plus a 404 confirms fixed-window deletion.
+		# Only an explicit removal plus a 404 confirms the deletion.
 		if removed and isinstance(exc, MsGraphNotFound):
 			return ev
 		ref = hashlib.sha256(ms_id.encode()).hexdigest()[:12]
@@ -1797,7 +1825,7 @@ def _verified_master(doc, master, expected_name):
 	return event
 
 
-def _settle_our_series(doc):
+def _settle_our_series(doc, round_key=None):
 	"""Flag the Frappe series whose master Outlook no longer has. Returns how many were deleted.
 
 	Asked only when this pull brought a removal that may have been one of their occurrences. A
@@ -1846,6 +1874,10 @@ def _settle_our_series(doc):
 		try:
 			result = graph.graph_request("GET", f"/me/events/{quote(master, safe='')}?$select=id", doc.name)
 		except MsGraphNotFound:
+			if round_key and event.get("custom_microsoft_seen_in_round") == round_key:
+				raise MsGraphError(_(
+					"A current Outlook occurrence conflicts with a missing series. The sync link was retained."
+				))
 			missing.append((name, master))
 			continue
 		if result.get("id") != master:
@@ -1956,6 +1988,8 @@ def _imported_patch_body(pending, base, remote):
 		if not all(key in pending and key in base for key in keys):
 			frappe.throw(_("Incomplete pending appointment property group."))
 
+		if not all(key in remote for key in keys):
+			frappe.throw(_("Outlook did not return enough information for a safe comparison."))
 		original = _normalise_imported_properties(base, keys)
 		wanted = _normalise_imported_properties(pending, keys)
 		current = _normalise_imported_properties(remote, keys)
@@ -2015,6 +2049,30 @@ def _check_imported_revision(event, pending):
 			frappe.throw(_("The appointment has changed since this edit was approved. Review it before sending."))
 
 
+def _verify_patch_response(calendar, path, ms_id, result, body):
+	"""A successful status and ID identify the target, not the applied values."""
+	def valid(row):
+		return isinstance(row, dict) and row.get("id") == ms_id and not _is_removed(row)
+
+	if not valid(result):
+		raise MsGraphError(_("Outlook did not confirm the original appointment. The edit is still pending."))
+	if not body.keys() <= result.keys() or ("isOnlineMeeting" in body and not result.get("onlineMeeting")):
+		result = graph.graph_request("GET", path, calendar.name, headers=UTC_PREFER)
+	if not valid(result) or not body.keys() <= result.keys() or result.get("isOrganizer") is False:
+		raise MsGraphError(_("Outlook did not confirm all requested changes. The edit is still pending."))
+	if "isOnlineMeeting" in body and (
+		result["isOnlineMeeting"] is not True or result["onlineMeetingProvider"] != body["onlineMeetingProvider"]
+	):
+		raise MsGraphError(_("Outlook did not confirm the requested Teams meeting."))
+	if "attendees" in body:
+		def recipients(row):
+			return sorted((_attendee_address(a), a.get("type") or "required") for a in row["attendees"])
+
+		if recipients(result) != recipients(body):
+			raise MsGraphError(_("Outlook did not confirm the requested attendees."))
+	return result
+
+
 def _send_imported_edit(calendar, event):
 	pending = _pending_imported_changes(event)
 
@@ -2057,17 +2115,14 @@ def _send_imported_edit(calendar, event):
 		result = graph.graph_request(
 			"PATCH", path, calendar.name, json=body, headers={"If-Match": etag},
 		)
-		if (
-			not isinstance(result, dict) or result.get("id") != event.custom_microsoft_event_id
-			or _is_removed(result)
-		):
-			frappe.throw(_("Outlook did not confirm the original appointment. The edit is still pending."))
+		result = _verify_patch_response(calendar, path, event.custom_microsoft_event_id, result, body)
+		if result.get("seriesMasterId") or result.get("type", "singleInstance") != "singleInstance":
+			frappe.throw(_("Editing imported recurring appointments is not supported."))
 		for keys in IMPORTED_EDIT_GROUPS:
-			if keys[0] in body and any(key in result for key in keys):
-				if not all(key in result for key in keys) or (
-					_normalise_imported_properties(result, keys) != _normalise_imported_properties(body, keys)
-				):
-					frappe.throw(_("Outlook did not confirm the requested changes. The edit is still pending."))
+			if keys[0] in body and (
+				_normalise_imported_properties(result, keys) != _normalise_imported_properties(body, keys)
+			):
+				frappe.throw(_("Outlook did not confirm the requested changes. The edit is still pending."))
 
 	return True
 
@@ -2325,15 +2380,38 @@ def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=Non
 	if event.get("custom_microsoft_sync_state") or event.get("custom_microsoft_pending_error"):
 		raise MsGraphError(_("Creation held. Review the previous Microsoft result before sending again."))
 	body = _approved_body(event, connection)
+	if not graph.integration_enabled():
+		return False
+	graph._raise_if_paused(calendar_name)
 	with graph.calendar_transaction(calendar_name):
 		try:
-			created = graph.graph_request("POST", "/me/events", calendar_name, json=body)
-			if not created.get("id") or not _store_graph_response(
+			transaction_id = intent.reserve(event, connection)
+			created = graph.graph_request(
+				"POST", "/me/events", calendar_name, json={**body, "transactionId": transaction_id},
+			)
+			ms_id = created.get("id") if isinstance(created, dict) else None
+			if not isinstance(ms_id, str) or not ms_id.strip():
+				raise MsGraphError(_("Microsoft creation could not be confirmed."))
+			intent.remember(event.name, transaction_id, ms_id)
+			if created.get("transactionId", transaction_id) != transaction_id:
+				raise MsGraphError(_("Microsoft returned an unexpected creation attempt."))
+			if not _store_graph_response(
 				event_name, created, calendar_name, live_doc=live_doc,
-				state=_sync_state_of(body), connection=connection,
+				state=_sync_state_of(body), connection=connection, transaction_id=transaction_id,
 			):
 				raise MsGraphError(_("Microsoft creation could not be confirmed."))
-		except MsGraphThrottled:
+			frappe.db.after_commit.add(lambda: intent.retire(event_name, transaction_id, linked_id=ms_id))
+			if live_doc is not None:
+				_undo_if_rolled_back(calendar_name, ms_id, event_name, event.owner, connection, transaction_id)
+		except graph.MsGraphDisabled:
+			# No request was sent or the only response was an explicit refusal.
+			intent.retire(event_name, transaction_id)
+			return False
+		except MsGraphThrottled as exc:
+			if getattr(exc, "refused", False):
+				intent.retire(event_name, transaction_id)
+			else:
+				_hold(event, _("Creation unconfirmed. Check the original mailbox before retrying."))
 			raise
 		except Exception:
 			_hold(event, _("Creation unconfirmed. Check the original mailbox before retrying."))
@@ -2377,13 +2455,9 @@ def _patch_in_graph(calendar_name, event_name, ms_id, connection, *, actor=None)
 				result = graph.graph_request(
 					"PATCH", path, calendar_name, json=body, headers={"If-Match": remote["@odata.etag"]},
 				)
-				if isinstance(result, dict):
-					returned = {
-						key: value for key, value in body.items()
-						if key in result and key != "onlineMeetingProvider"
-					}
-					if _reconcile_patch(returned, state, current, result):
-						raise MsGraphError(_("Outlook returned different values for this update."))
+				result = _verify_patch_response(cal, path, ms_id, result, body)
+				if _reconcile_patch(body, state, current, result):
+					raise MsGraphError(_("Outlook returned different values for this update."))
 			_acknowledge_patch(cal, event, result, current)
 			return bool(body)
 	except MsGraphThrottled:
@@ -2807,7 +2881,9 @@ def _acknowledge_patch(calendar, event, result, current):
 	_save_acknowledgement(event.name, values)
 
 
-def _store_graph_response(event_name, created, calendar_name, live_doc=None, *, state, connection):
+def _store_graph_response(
+	event_name, created, calendar_name, live_doc=None, *, state, connection, transaction_id=None,
+):
 	"""Link a new POST only. Never replace or compensate an existing meeting."""
 	ms_id = created.get("id")
 	if not isinstance(ms_id, str) or not ms_id.strip() or _is_removed(created):
@@ -2828,11 +2904,37 @@ def _store_graph_response(event_name, created, calendar_name, live_doc=None, *, 
 		_save_acknowledgement(event_name, values)
 	except Exception:
 		frappe.log_error(title=f"MS event link could not be stored: {event_name}")
-		_undo_orphaned_graph_event(cal, ms_id, event_name)
+		# A reserved creation has durable recovery evidence. Preserve it and
+		# the appointment for review. Only unreserved responses need cleanup.
+		if not transaction_id:
+			_undo_orphaned_graph_event(cal, ms_id, event_name)
 		return False
 	if live_doc is not None:
 		live_doc.update(values)
 	return True
+
+
+def _has_surviving_link(calendar, ms_id):
+	"""Lock every claim before DELETE, including independently connected copies.
+
+	/me/events/{id} addresses a mailbox. Two connections to it can have different
+	names and generations. Even conflicting provider calendar IDs are ambiguous
+	because the DELETE does not specify a calendar. Only a proven different
+	mailbox can be excluded.
+	"""
+	for row in _scoped_event_query(None, [ms_id]).run(as_dict=True):
+		name = row.custom_microsoft_calendar
+		if not name or name == calendar.name or row.custom_microsoft_event_id != ms_id:
+			return True
+		try:
+			other = frappe.get_doc("Microsoft Calendar", name, for_update=True)
+		except frappe.DoesNotExistError:
+			return True
+		if not binding.matches(row, other):
+			return True
+		if other.microsoft_account_id.strip().lower() == calendar.microsoft_account_id.strip().lower():
+			return True
+	return False
 
 
 def _undo_orphaned_graph_event(calendar, ms_id, event_name):
@@ -2840,7 +2942,7 @@ def _undo_orphaned_graph_event(calendar, ms_id, event_name):
 	try:
 		if not binding.locked_calendar(calendar.name, binding.identity(calendar), push=True):
 			return
-		if _existing_event_map(calendar, [ms_id]):
+		if _has_surviving_link(calendar, ms_id):
 			return
 		graph.graph_request("DELETE", f"/me/events/{quote(ms_id, safe='')}", calendar.name)
 	except Exception:
@@ -3262,8 +3364,7 @@ def event_on_update(doc, method=None):
 
 	try:
 		if not ms_id and _wants_new_teams_meeting(doc):
-			if _create_in_graph(cal.name, doc.name, connection=connection, live_doc=doc, actor=owner):
-				_undo_if_rolled_back(cal.name, doc.custom_microsoft_event_id, doc.name, owner, connection)
+			_create_in_graph(cal.name, doc.name, connection=connection, live_doc=doc, actor=owner)
 			return
 		operation = "patch" if ms_id else "create"
 		_queue_or_do_it_after_commit(
@@ -3300,7 +3401,7 @@ def _wants_new_teams_meeting(doc):
 	return bool(getattr(doc, "custom_add_teams_meeting", 0)) and not getattr(doc, "custom_teams_join_url", None)
 
 
-def _undo_if_rolled_back(calendar_name, ms_id, event_name, owner, connection):
+def _undo_if_rolled_back(calendar_name, ms_id, event_name, owner, connection, transaction_id):
 	"""Compensate only a new Teams POST whose original binding did not survive."""
 	if not ms_id:
 		return
@@ -3308,7 +3409,8 @@ def _undo_if_rolled_back(calendar_name, ms_id, event_name, owner, connection):
 	def undo_unless_kept():
 		# A savepoint rollback leaves commit callbacks in place. A full rollback
 		# may also have rolled back the connection itself, so verify both cases.
-		delete_event_in_graph(calendar_name, ms_id, owner, connection, event_name, rollback_cleanup=True)
+		if delete_event_in_graph(calendar_name, ms_id, owner, connection, event_name, rollback_cleanup=True):
+			intent.retire(event_name, transaction_id)
 
 	frappe.db.after_rollback.add(undo_unless_kept)
 	frappe.db.after_commit.add(undo_unless_kept)
@@ -3383,7 +3485,7 @@ def delete_event_in_graph(
 	if not cal or cal.user != event_owner or not frappe.db.get_value("User", event_owner, "enabled", for_update=True):
 		frappe.log_error(title="Microsoft deletion held", message=_("The original calendar connection is unavailable."))
 		return False
-	if _scoped_event_query(cal.name, [ms_event_id]).run():
+	if _has_surviving_link(cal, ms_event_id):
 		return False
 	if not rollback_cleanup and frappe.db.get_value("Event", event_name, "name", for_update=True):
 		return False
