@@ -2385,6 +2385,7 @@ def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=Non
 	graph._raise_if_paused(calendar_name)
 	with graph.calendar_transaction(calendar_name):
 		try:
+			attempt = event.get(intent.ATTEMPT) or None
 			transaction_id = intent.reserve(event, connection)
 			created = graph.graph_request(
 				"POST", "/me/events", calendar_name, json={**body, "transactionId": transaction_id},
@@ -2392,7 +2393,7 @@ def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=Non
 			ms_id = created.get("id") if isinstance(created, dict) else None
 			if not isinstance(ms_id, str) or not ms_id.strip():
 				raise MsGraphError(_("Microsoft creation could not be confirmed."))
-			intent.remember(event.name, transaction_id, ms_id)
+			intent.remember(event.name, transaction_id, ms_id, attempt=attempt)
 			if created.get("transactionId", transaction_id) != transaction_id:
 				raise MsGraphError(_("Microsoft returned an unexpected creation attempt."))
 			if not _store_graph_response(
@@ -2400,16 +2401,18 @@ def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=Non
 				state=_sync_state_of(body), connection=connection, transaction_id=transaction_id,
 			):
 				raise MsGraphError(_("Microsoft creation could not be confirmed."))
-			frappe.db.after_commit.add(lambda: intent.retire(event_name, transaction_id, linked_id=ms_id))
+			frappe.db.after_commit.add(
+				lambda: intent.retire(event_name, transaction_id, linked_id=ms_id, attempt=attempt)
+			)
 			if live_doc is not None:
-				_undo_if_rolled_back(calendar_name, ms_id, event_name, event.owner, connection, transaction_id)
+				_undo_if_rolled_back(calendar_name, ms_id, event_name, event.owner, connection, transaction_id, attempt)
 		except graph.MsGraphDisabled:
 			# No request was sent or the only response was an explicit refusal.
-			intent.retire(event_name, transaction_id)
+			intent.retire(event_name, transaction_id, attempt=attempt)
 			return False
 		except MsGraphThrottled as exc:
 			if getattr(exc, "refused", False):
-				intent.retire(event_name, transaction_id)
+				intent.retire(event_name, transaction_id, attempt=attempt)
 			else:
 				_hold(event, _("Creation unconfirmed. Check the original mailbox before retrying."))
 			raise
@@ -3147,6 +3150,19 @@ def _connected_change(doc, before):
 	return participants(doc) != participants(before)
 
 
+@frappe.whitelist(methods=["POST"])
+def prepare_teams_draft(draft: str, calendar_name: str):
+	"""Issue evidence for this unsaved Desk Event, never authority to dispatch."""
+	frappe.has_permission("Event", "create", throw=True)
+	return intent.prepare(draft, calendar_name)
+
+
+def validate_teams_draft(doc, method=None):
+	"""Serialise simultaneous submissions before either can contend for an Event number."""
+	if not frappe.flags.in_microsoft_sync:
+		intent.validate_draft(doc)
+
+
 def guard_event_binding(doc, method=None):
 	"""Run before even an ignore_validate save can clear a link or change the sender."""
 	if frappe.flags.in_microsoft_sync:
@@ -3160,6 +3176,8 @@ def guard_event_binding(doc, method=None):
 	_keep_server_managed_fields(doc)
 	if not before:
 		if doc.get("custom_sync_with_microsoft_calendar"):
+			if doc.get("custom_add_teams_meeting") and doc.get(intent.ATTEMPT) != intent.draft_key(doc.get("localname")):
+				frappe.throw(_("This Teams draft could not be verified. Check the original mailbox."))
 			if doc.owner != frappe.session.user:
 				frappe.throw(_("Only the Event owner can connect this appointment."), frappe.PermissionError)
 			_validate_calendar_owner(doc)
@@ -3192,6 +3210,13 @@ def guard_event_binding(doc, method=None):
 		)
 	if doc.get("custom_sync_with_microsoft_calendar"):
 		_validate_calendar_owner(doc)
+		if before.get(intent.ATTEMPT) and not linked and before.get("custom_microsoft_pending_changes"):
+			# An initial save can commit while dispatch is paused. Never transfer
+			# that draft to a replacement mailbox before its first POST.
+			previous = frappe.parse_json(before.custom_microsoft_pending_changes)
+			cal = frappe.get_doc("Microsoft Calendar", doc.custom_microsoft_calendar, for_update=True)
+			if not isinstance(previous, dict) or previous.get("connection") != binding.identity(cal):
+				frappe.throw(_("This Teams draft belongs to the original Microsoft Calendar. Check that mailbox."))
 
 
 def event_validate(doc, method=None):
@@ -3230,6 +3255,7 @@ def event_validate(doc, method=None):
 #: Event fields only the sync writes. The form shows them read-only, but Frappe does not enforce
 #: read_only on a save, and a form opened before the sync filled them in sends them back empty.
 EVENT_SERVER_MANAGED_FIELDS = (
+	intent.ATTEMPT,
 	"custom_microsoft_is_organizer",
 	"custom_microsoft_pending_changes",
 	"custom_microsoft_pending_base",
@@ -3298,10 +3324,13 @@ def _approval(event, connection, body):
 	For local Events the existing pending field stores only a digest, never a
 	second copy of the invitation. Imported appointments keep their own format.
 	"""
-	return json.dumps({
+	approval = {
 		"connection": connection,
 		"revision": binding.digest(event.name, event.owner, event.custom_microsoft_event_id, body),
-	}, sort_keys=True)
+	}
+	if event.get(intent.ATTEMPT) and not event.get("custom_microsoft_event_id"):
+		approval["attempt"] = event.get(intent.ATTEMPT)
+	return json.dumps(approval, sort_keys=True)
 
 
 def _pending_local_base(event):
@@ -3375,6 +3404,14 @@ def event_on_update(doc, method=None):
 		)
 	except Exception:
 		frappe.log_error(title=f"MS Event on_update sync failed: {doc.name}")
+		if doc.get(intent.ATTEMPT) and not ms_id:
+			doc.custom_microsoft_pending_error = frappe.db.get_value(
+				"Event", doc.name, "custom_microsoft_pending_error"
+			)
+			frappe.msgprint(
+				_("Teams creation could not be confirmed. Check the original mailbox before retrying."),
+				indicator="orange",
+			)
 
 
 def _remember_state_before_this_edit(doc, cal):
@@ -3401,7 +3438,7 @@ def _wants_new_teams_meeting(doc):
 	return bool(getattr(doc, "custom_add_teams_meeting", 0)) and not getattr(doc, "custom_teams_join_url", None)
 
 
-def _undo_if_rolled_back(calendar_name, ms_id, event_name, owner, connection, transaction_id):
+def _undo_if_rolled_back(calendar_name, ms_id, event_name, owner, connection, transaction_id, attempt):
 	"""Compensate only a new Teams POST whose original binding did not survive."""
 	if not ms_id:
 		return
@@ -3409,8 +3446,10 @@ def _undo_if_rolled_back(calendar_name, ms_id, event_name, owner, connection, tr
 	def undo_unless_kept():
 		# A savepoint rollback leaves commit callbacks in place. A full rollback
 		# may also have rolled back the connection itself, so verify both cases.
+		if attempt and frappe.db.get_value("Event", event_name, "name", for_update=True):
+			return
 		if delete_event_in_graph(calendar_name, ms_id, owner, connection, event_name, rollback_cleanup=True):
-			intent.retire(event_name, transaction_id)
+			intent.retire(event_name, transaction_id, attempt=attempt)
 
 	frappe.db.after_rollback.add(undo_unless_kept)
 	frappe.db.after_commit.add(undo_unless_kept)

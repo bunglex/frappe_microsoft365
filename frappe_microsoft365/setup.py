@@ -203,6 +203,17 @@ def create_event_custom_fields(only_definitions=False):
 				"no_copy": 1,
 			},
 			{
+				"fieldname": "custom_microsoft_creation_attempt",
+				"fieldtype": "Data",
+				"label": "Teams Creation Reference",
+				"insert_after": "custom_pulled_from_microsoft",
+				"hidden": 1,
+				"read_only": 1,
+				"no_copy": 1,
+				"print_hide": 1,
+				"unique": 1,
+			},
+			{
 				"fieldname": "custom_add_teams_meeting",
 				"fieldtype": "Check",
 				"label": "Add Teams meeting",

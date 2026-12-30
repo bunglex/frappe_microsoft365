@@ -4,14 +4,15 @@
  "module": "Frappe Microsoft 365",
  "engine": "InnoDB",
  "autoname": "hash",
- "description": "Unresolved Event creation attempts. Managed only by the calendar connector.",
- "field_order": ["event_name", "connection_digest", "approval_digest", "transaction_id", "returned_id"],
+ "description": "Event creation reservations and completed Teams draft attempts. Managed only by the calendar connector.",
+ "field_order": ["event_name", "connection_digest", "approval_digest", "transaction_id", "returned_id", "linked"],
  "fields": [
   {"fieldname": "event_name", "fieldtype": "Data", "label": "Event Name", "read_only": 1, "reqd": 1},
   {"fieldname": "connection_digest", "fieldtype": "Data", "label": "Original Connection Digest", "read_only": 1, "reqd": 1},
   {"fieldname": "approval_digest", "fieldtype": "Data", "label": "Approval Digest", "read_only": 1, "reqd": 1},
   {"fieldname": "transaction_id", "fieldtype": "Data", "label": "Graph Transaction ID", "read_only": 1, "reqd": 1},
-  {"fieldname": "returned_id", "fieldtype": "Small Text", "label": "Reported Appointment ID", "read_only": 1}
+  {"fieldname": "returned_id", "fieldtype": "Small Text", "label": "Reported Appointment ID", "read_only": 1},
+  {"fieldname": "linked", "fieldtype": "Check", "label": "Event Link Confirmed", "read_only": 1, "default": "0"}
  ],
  "permissions": [],
  "sort_field": "modified",

@@ -1,5 +1,8 @@
-"""One committed reservation per Event, independent of a possibly inline Teams save."""
+"""Committed creation reservations for saved Events and unsaved Teams drafts."""
 
+import hmac
+import re
+import time
 import uuid
 from contextlib import closing
 
@@ -10,19 +13,90 @@ from frappe.model.document import Document
 from frappe_microsoft365 import calendar_binding, microsoft_graph
 
 DOCTYPE = "Microsoft Creation Intent"
+ATTEMPT = "custom_microsoft_creation_attempt"
+DRAFT_LIFETIME = 24 * 60 * 60
 
 
 class MicrosoftCreationIntent(Document):
 	pass
 
 
+def _signature(draft, connection, issued):
+	from frappe.utils.verified_command import get_secret
+
+	message = calendar_binding.digest("create-teams", draft, frappe.session.user, connection, issued)
+	return hmac.digest(get_secret().encode(), message.encode(), "sha256").hex()
+
+
+def _connection(calendar_name):
+	cal = frappe.get_doc("Microsoft Calendar", calendar_name, for_update=True)
+	connection = calendar_binding.identity(cal)
+	if cal.user != frappe.session.user or not cal.authorized or not connection:
+		frappe.throw(
+			_("Verify your original Microsoft Calendar before saving this Teams meeting."), frappe.PermissionError
+		)
+	return connection
+
+
+def draft_key(draft):
+	if not isinstance(draft, str) or not re.fullmatch(r"new-event-[a-zA-Z0-9_-]{6,64}", draft):
+		frappe.throw(_("This Teams draft has no valid identity. Check the original mailbox before starting again."))
+	# Reissuing a signature, changing the account or editing the invitation
+	# must never allocate a second reservation for the same Desk document.
+	return calendar_binding.digest("teams-draft", draft)
+
+
+def prepare(draft, calendar_name):
+	draft_key(draft)
+	issued = str(int(time.time()))
+	return issued + "." + _signature(draft, _connection(calendar_name), issued)
+
+
+def validate_draft(doc):
+	"""Desk savedocs preserves the temporary name in localname before allocating EV..."""
+	token = doc.get(ATTEMPT)
+	draft = doc.get("localname")
+	teams = doc.get("custom_sync_with_microsoft_calendar") and doc.get("custom_add_teams_meeting")
+	if not (teams or token):
+		# Removing both the ticket and the Teams option must not turn a retry
+		# into an ordinary queued invitation for the same Desk draft.
+		if draft:
+			_check_unused(calendar_binding.digest("teams-draft", draft))
+		return
+	key = draft_key(draft)
+	if not teams or not doc.get("custom_microsoft_calendar") or doc.get("custom_teams_join_url"):
+		frappe.throw(_("Teams meeting details changed. Check the original mailbox before starting again."))
+	connection = _connection(doc.custom_microsoft_calendar)
+	issued, _separator, signature = token.partition(".") if isinstance(token, str) else ("", "", "")
+	if not (
+		doc.meta.has_field(ATTEMPT) and re.fullmatch("[0-9]{10}", issued)
+		and 0 <= time.time() - int(issued) <= DRAFT_LIFETIME
+		and hmac.compare_digest(signature.encode(), _signature(draft, connection, issued).encode())
+	):
+		frappe.throw(_("Cannot verify this Teams draft. Check the original mailbox before starting again."))
+
+	_check_unused(key)
+	doc.set(ATTEMPT, key)
+
+
+def _check_unused(key):
+	# Read outside the Event snapshot because an interrupted request can
+	# have committed only the reservation, even before a savepoint rollback.
+	with closing(microsoft_graph.independent_db()) as db:
+		if db.sql("select name from `tabMicrosoft Creation Intent` where name=%s", key):
+			frappe.throw(_(
+				"This draft may already have sent an invitation. Check the original mailbox and saved Events "
+				"with your administrator before trying again. Creation reference {0}."
+			).format(key))
+
+
 def reserve(event, connection):
-	"""The unique Event key fences later revisions, even on a replacement connection.
+	"""The unique draft or Event key fences later revisions, even on a replacement connection.
 
 	Don't use a Link here. The Event can be uncommitted on the other connection.
 	Retirement needs proof of a committed link or a definitive non-delivery.
 	"""
-	name = calendar_binding.digest(event.name)
+	name = event.get(ATTEMPT) or calendar_binding.digest(event.name)
 	transaction_id = str(uuid.uuid4())
 	with closing(microsoft_graph.independent_db()) as db:
 		if db.sql("select name from `tabMicrosoft Creation Intent` where name=%s", name):
@@ -39,18 +113,18 @@ def reserve(event, connection):
 	return transaction_id
 
 
-def remember(event_name, transaction_id, ms_id):
+def remember(event_name, transaction_id, ms_id, *, attempt=None):
 	"""An ID for investigation if the Event write fails. Never use it to guess a link."""
 	with closing(microsoft_graph.independent_db()) as db:
 		db.sql(
 			"""update `tabMicrosoft Creation Intent` set returned_id=%s, modified=NOW()
 			where name=%s and transaction_id=%s""",
-			(ms_id, calendar_binding.digest(event_name), transaction_id),
+			(ms_id, attempt or calendar_binding.digest(event_name), transaction_id),
 		)
 		db.commit()
 
 
-def retire(event_name, transaction_id, *, linked_id=None):
+def retire(event_name, transaction_id, *, linked_id=None, attempt=None):
 	"""After commit, a savepoint rollback may have removed the acknowledgement.
 
 	The caller's snapshot can predate the reservation. Use a fresh connection
@@ -58,11 +132,23 @@ def retire(event_name, transaction_id, *, linked_id=None):
 	"""
 	with closing(microsoft_graph.independent_db()) as db:
 		if linked_id is not None:
-			rows = db.sql("select custom_microsoft_event_id from `tabEvent` where name=%s", event_name)
-			if not rows or rows[0][0] != linked_id:
+			rows = db.sql(
+				"select custom_microsoft_event_id, custom_microsoft_creation_attempt from `tabEvent` where name=%s",
+				event_name,
+			)
+			if not rows or rows[0][0] != linked_id or (rows[0][1] or None) != attempt:
+				return
+			if attempt:
+				# A lost Desk response can be retried even after commit or deletion.
+				db.sql(
+					"""update `tabMicrosoft Creation Intent` set linked=1, modified=NOW()
+					where name=%s and transaction_id=%s and event_name=%s""",
+					(attempt, transaction_id, event_name),
+				)
+				db.commit()
 				return
 		db.sql(
 			"delete from `tabMicrosoft Creation Intent` where name=%s and transaction_id=%s",
-			(calendar_binding.digest(event_name), transaction_id),
+			(attempt or calendar_binding.digest(event_name), transaction_id),
 		)
 		db.commit()

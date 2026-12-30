@@ -65,7 +65,7 @@ class SyncTestCase(BaseTestCase):
 
 		def reserve_fixture(event, connection):
 			transaction_id = reserve(event, connection)
-			self.addCleanup(sync.intent.retire, event.name, transaction_id)
+			self.addCleanup(sync.intent.retire, event.name, transaction_id, attempt=event.get(sync.intent.ATTEMPT))
 			return transaction_id
 
 		self.enterContext(patch.object(sync.intent, "reserve", reserve_fixture))
@@ -129,6 +129,11 @@ class SyncTestCase(BaseTestCase):
 			values["custom_microsoft_event_id"] = ms_id
 		values.update(kwargs)
 		if not values.get("custom_microsoft_event_id"):
+			if values.get("custom_add_teams_meeting") and values.get("custom_sync_with_microsoft_calendar"):
+				values["localname"] = "new-event-" + frappe.generate_hash(length=10)
+				values[sync.intent.ATTEMPT] = sync.prepare_teams_draft(
+					values["localname"], values["custom_microsoft_calendar"]
+				)
 			return frappe.get_doc(values).insert(ignore_permissions=True)
 		# Seed a previously confirmed provider link as the connector does, never
 		# via a client-supplied identifier on an ordinary new Event.

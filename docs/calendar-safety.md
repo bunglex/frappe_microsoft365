@@ -55,26 +55,57 @@ generation differs. Conflicting calendars or unverifiable claims block deletion.
 
 ## Interrupted creation
 
-A **Microsoft Creation Intent** is a connector reservation, with no Desk write
-permissions. An operator can inspect it by Event name on the original site.
-Compare its owner, original connection digest, approval digest, Graph
-`transactionId` and any returned appointment ID against the original Event
-and mailbox. If there is no ID or the Event save rolled back, retain the
-reservation and check the calendar with its owner. A missing search result
-alone cannot prove rejection. Avoid retrying, clearing the reservation, or
-cancelling an appointment on a guess. Uncertain cases require explicit review.
-There is no automatic relink or timed expiry.
+### Unsaved Teams drafts
 
-The reservation commits independently before POST. This is essential for
-inline Teams saves whose Event, child rows and approvals may still roll back.
-The Event name is unique among open reservations. A later revision cannot
-start a second attempt. Even a reused Event number may require review.
-Explicit authentication and rate-limit refusals can retry within the same
-request using the same transaction ID. A lost response or a service failure
-with uncertain acceptance stops creation. A fresh transaction checks the
-committed link before retiring the reservation. A confirmed rollback cleanup
-or a definite refusal can also retire it. A crash after local acknowledgement
-may leave a redundant reservation. Preserve it until reviewed.
+Desk requests a signature for a new Teams meeting before sending the first save.
+It stays on that document through a failed request. A separate **New Event**
+gets its own temporary name and can have exactly the same invitation details.
+Do not start another Event to recover a missing reply. Check the original mailbox
+and saved Events with the owner first. A browser reload can discard an unsaved
+form. The connector cannot identify a retyped invitation as the earlier draft.
+
+Non-Desk creators of new synchronised Teams Events must also prepare the draft.
+As the owner, POST `frappe_microsoft365.microsoft_calendar_sync.prepare_teams_draft`
+with the native `new-event-…` name as `draft` and the selected `calendar_name`.
+Keep that name and the returned `custom_microsoft_creation_attempt` value for
+retries. Native `savedocs` copies the name into `localname`. For a direct insert
+supply `localname` explicitly. The signature covers Teams creation, the draft,
+the authenticated owner, the verified connection including its generation, and
+issue time. A missing, invalid or over-24-hour signature stops the save. Expiry
+or a fresh signature never clears a reservation. Existing Events need no ticket.
+
+The insert hook checks the connection under lock before Event numbering.
+Only the stable draft digest is stored on the Event. This unique reference
+also keys the **Microsoft Creation Intent**, even after a rollback frees an
+Event number. The database primary key fences competing sends. The separately
+committed reservation precedes POST. Acknowledgement records the returned ID.
+After commit, a fresh read checks both the exact appointment ID and reference
+before marking the attempt linked. Completed draft rows remain as evidence
+against stale submissions, including after deletion. Budget one retained row
+per successful initial Teams draft. No automatic expiry or purge runs.
+
+### Operator review
+
+Use the creation reference shown by Desk or stored on the Event to find the
+intent on the original site. There are no new Desk permissions. Check owner,
+connection digest, approval digest, Graph transaction ID, any returned ID and
+the linked flag. An Event number alone is insufficient. A different Event may
+now use it. Never attach, clear or cancel anything solely by that number.
+
+If the outcome is uncertain, preserve the reservation. Compare the original
+mailbox and local links with the owner. If the meeting exists, keep the
+existing invitation and reconcile it with the original calendar, including
+any imported copy. An empty search cannot prove non-delivery. Only start a
+replacement draft after explicit reconciliation. There is no automatic
+relink or cancellation of uncertain outcomes. An interrupted commit can
+leave a correct link with an unconfirmed flag. Verify both records.
+
+Existing reservations for saved Events still use their Event key. A known
+authentication or rate-limit refusal can retry with the same transaction ID
+within the request. A definitive refusal or verified rollback compensation
+can retire a reservation. A lost response or ambiguous acceptance cannot.
+Historical interrupted drafts have no recoverable draft identity. Inventory
+these separately before allowing new submissions.
 
 ## Upgrade and operational checks
 
@@ -89,8 +120,15 @@ Microsoft identity. A token refresh for the same account keeps the version.
 
 Use the normal Frappe schema migration for Microsoft Calendar and Microsoft Creation Intent during an approved upgrade.
 Load the updated code and metadata in all web and worker processes together. Calendar
-dispatch stays on hold while the field is unavailable. There is no Event schema change,
-data patch or bulk backfill. An existing calendar with a verified account
+dispatch stays on hold while the generation field is unavailable. The install
+and migration hooks add the hidden, read-only, non-copying unique Event Data
+field `custom_microsoft_creation_attempt`. The intent gains the `linked` check
+(default off). No historical IDs or approvals are rewritten. Verify both
+columns and the unique index, clear hook and form caches, and refresh Desk.
+Pause all dispatch during migration or rollback. Older code cannot enforce the
+draft keys. Keep it offline with the extra columns and evidence intact until
+all uncertain operations have been reconciled and compatible code is restored.
+An existing calendar with a verified account
 and no version uses its original record identity until a switch. A legacy unstamped
 link also requires the same owner and calendar and cannot predate that connection.
 Older queued calls lacking proof stay blocked. Review outstanding pre-upgrade changes
@@ -125,3 +163,24 @@ together with the migrated metadata. Check one approved appointment before
 resuming. For rollback, stop dispatch again. Preserve newer provider outcomes
 and reconcile them separately from the database restore. Older workers cannot
 honour open reservations. Keep them stopped until recovery is verified. See also [checking imported appointments](calendar-delta-repair.md).
+
+## Disposable Teams draft regression
+
+Run `frappe_microsoft365.tests.test_teams_draft` with the calendar dispatch,
+safeguards, overlap and two-way tests. Use only synthetic users on an isolated
+site with email muted and the scheduler stopped. For the HTTP check, intercept
+the Graph transport and token lookup in a disposable web process. Append and
+flush each acceptance to an independent file before returning a unique ID.
+Never deduplicate at the mock.
+
+1. Log in as the owner. Prepare a new draft with an attendee and submit it to
+   `frappe.desk.form.save.savedocs`. Exit the server immediately after mock
+   acceptance. Repeat separately after storing the ID and before Event commit.
+2. Restart, save an unrelated local Event using the released number and retry
+   the original request twice. Expect one POST, zero DELETEs, the original
+   reservation, a visible review message and no change to the unrelated Event.
+   Repeat worker delivery and scheduled catch-up.
+3. Race two authenticated submissions. Try altered evidence, another user,
+   another connection and an edited invitation. Verify that a successful
+   response lost on its way to Desk leaves the original form protected.
+   A new form with identical details must receive its own join link.
