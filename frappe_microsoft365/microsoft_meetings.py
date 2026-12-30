@@ -17,7 +17,7 @@ import frappe
 from frappe import _
 from frappe.utils import add_to_date, get_datetime
 
-from frappe_microsoft365 import microsoft_graph as graph
+from frappe_microsoft365 import calendar_binding, microsoft_graph as graph
 from frappe_microsoft365.microsoft_calendar_sync import (
 	_check_owner,
 	_iso_utc,
@@ -49,8 +49,12 @@ def create_meeting(
 	Returns (calendar path): {event_id, web_link, join_url, online_meeting_id}
 	Returns (standalone path): {online_meeting_id, join_url, calendar_associated: False}
 	"""
-	doc = frappe.get_doc("Microsoft Calendar", calendar_name)
+	doc = frappe.get_doc("Microsoft Calendar", calendar_name, for_update=True)
 	_check_owner(doc)
+	if doc.user != frappe.session.user:
+		frappe.throw(_("Only the Microsoft Calendar owner can create a meeting."), frappe.PermissionError)
+	if not calendar_binding.locked_calendar(calendar_name, calendar_binding.identity(doc), push=True):
+		frappe.throw(_("Verify the original Microsoft account and enable calendar push to create a meeting."))
 
 	if isinstance(attendees, str):
 		attendees = [a.strip() for a in attendees.replace(",", "\n").split("\n") if a.strip()]
@@ -72,7 +76,8 @@ def create_meeting(
 		if att:
 			payload["attendees"] = att
 
-		event = graph.graph_request("POST", "/me/events", calendar_name, json=payload)
+		with graph.calendar_transaction(calendar_name):
+			event = graph.graph_request("POST", "/me/events", calendar_name, json=payload)
 		online = event.get("onlineMeeting") or {}
 		join_url = online.get("joinUrl")
 
@@ -98,7 +103,8 @@ def create_meeting(
 		"endDateTime": _iso_utc(end_datetime),
 		"subject": subject,
 	}
-	meeting = graph.graph_request("POST", "/me/onlineMeetings", calendar_name, json=payload)
+	with graph.calendar_transaction(calendar_name):
+		meeting = graph.graph_request("POST", "/me/onlineMeetings", calendar_name, json=payload)
 	return {
 		"online_meeting_id": meeting.get("id"),
 		"join_url": meeting.get("joinWebUrl"),

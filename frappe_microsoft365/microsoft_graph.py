@@ -9,7 +9,8 @@ See docs/graph-api-reference.md for the verified endpoint/permission contract.
 
 import math
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from http import cookiejar
 from urllib.parse import urlsplit
@@ -525,6 +526,25 @@ def _max_inline_wait():
 	return MAX_BACKGROUND_RETRY_AFTER_SECONDS
 
 
+_locked_calendar = ContextVar("m365_locked_calendar", default=None)
+
+
+@contextmanager
+def calendar_transaction(calendar_name):
+	"""The caller holds the connection row. Refresh must not commit its locks or savepoints.
+
+	A request-local token could belong to an earlier incarnation of this connection.
+	Discard it at both boundaries, including on rollback. Keep throttling in force.
+	"""
+	handle = _locked_calendar.set(calendar_name)
+	clear_token_cache(calendar_name)
+	try:
+		yield
+	finally:
+		clear_token_cache(calendar_name)
+		_locked_calendar.reset(handle)
+
+
 def _store_tokens(calendar_name, result, commit=True):
 	"""Write freshly minted tokens onto the connection, without loading or saving the document.
 
@@ -556,7 +576,7 @@ def _store_tokens(calendar_name, result, commit=True):
 		updates["microsoft_user_email"] = claims.get("preferred_username")
 	frappe.db.set_value("Microsoft Calendar", calendar_name, updates, update_modified=False)
 	frappe.clear_document_cache("Microsoft Calendar", calendar_name)
-	if commit:
+	if commit and _locked_calendar.get() != calendar_name:
 		frappe.db.commit()  # nosemgrep
 
 	# Whatever the rest of the request does next has to use the token that was just minted; the
@@ -629,12 +649,17 @@ def _refresh_access_token(name):
 	under a per-connection lock, and the token is read again once the lock is held: when another
 	worker has refreshed meanwhile, its token is used and Microsoft is not asked twice.
 	"""
-	with _refresh_lock(name):
+	locked = _locked_calendar.get() == name
+	# A calendar operation already has an exclusive database lock. Waiting on
+	# Redis as well would invert the normal refresh lock order.
+	with nullcontext() if locked else _refresh_lock(name):
 		# The re-read has to see what the other worker committed. Inside a transaction that
 		# began before that commit, REPEATABLE READ keeps answering from the old snapshot, so the
 		# snapshot is ended first. A refresh is already a commit point (_store_tokens commits),
 		# so this moves it a few statements earlier rather than adding a new one.
-		frappe.db.commit()  # nosemgrep
+		if not locked:
+			frappe.db.commit()  # nosemgrep
+		account = frappe.db.get_value("Microsoft Calendar", name, "microsoft_account_id", for_update=True)
 		token, expiry, _row = _stored_token(name)
 		if token and expiry and expiry > now_datetime():
 			_cache_token(name, token, expiry)
@@ -648,6 +673,9 @@ def _refresh_access_token(name):
 		except MsGraphAuthorizationLost as e:
 			mark_authorization_lost(name, str(e))
 			raise
+		oid = (result.get("id_token_claims") or {}).get("oid")
+		if oid and account and oid.lower() != account.lower():
+			raise MsGraphError(_("Token refresh returned another Microsoft account. Authorise again."))
 		_store_tokens(name, result)
 		return result.get("access_token")
 
@@ -706,7 +734,8 @@ def mark_authorization_lost(calendar_name, reason):
 	# Committed on its own: whatever called Graph is about to fail, and a rollback of its work
 	# must not take the mark (and the notification) with it, or the next run finds the connection
 	# still "authorised", refreshes again and notifies again.
-	frappe.db.commit()  # nosemgrep
+	if _locked_calendar.get() != calendar_name:
+		frappe.db.commit()  # nosemgrep
 
 
 def _notify_authorization_lost(calendar_name, reason):

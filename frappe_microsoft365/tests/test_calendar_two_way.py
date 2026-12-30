@@ -88,11 +88,8 @@ class GraphTestCase(SyncTestCase):
 
 	def _quiet_event(self, ms_id=None, **kwargs):
 		"""A Frappe-originated Event inserted without its save reaching Graph."""
-		frappe.flags.in_microsoft_sync = True
-		try:
+		with patch.object(frappe, "enqueue"):
 			return self._local_event(ms_id, **kwargs)
-		finally:
-			frappe.flags.in_microsoft_sync = False
 
 
 # --- B3: all-day events ----------------------------------------------------------------
@@ -472,7 +469,9 @@ class TestOneEventOneMeeting(GraphTestCase):
 		fake = FakeGraph({("POST", f"{GRAPH}/me/events"): {"id": "AAMk-second"}})
 
 		with self._network(fake):
-			self.assertFalse(sync._create_in_graph(CALENDAR, event.name, live_doc=event))
+			self.assertFalse(sync._create_in_graph(
+				CALENDAR, event.name, live_doc=event, connection=sync.binding.identity(self.calendar)
+			))
 
 		self.assertEqual(fake.calls, [])
 		self.assertEqual(event.custom_microsoft_event_id, "AAMk-first")
@@ -504,7 +503,8 @@ class TestOneEventOneMeeting(GraphTestCase):
 		self.assertTrue(call[1]["enqueue_after_commit"])
 
 		with self._network(fake), patch.object(frappe.db, "commit"):
-			sync.create_event_in_graph(call[1]["event_name"])
+			self.assertEqual(call.kwargs["connection"], sync.binding.identity(self.calendar))
+			sync.create_event_in_graph(**self._job(event))
 		((method, url, body),) = fake.calls
 		self.assertEqual((method, url, body["subject"]), ("POST", f"{GRAPH}/me/events", "Plain"))
 		self.assertEqual(frappe.db.get_value("Event", event.name, "custom_microsoft_event_id"), "AAMk-later")
@@ -521,6 +521,8 @@ class TestOneEventOneMeeting(GraphTestCase):
 		)
 
 	def test_a_teams_meeting_is_deleted_again_when_its_save_rolls_back(self):
+		# Only a connection that survives the rollback can authorise cleanup.
+		frappe.db.commit()
 		fake = self._teams_fake()
 		with self._network(fake):
 			event = self._local_event(subject="Teams", custom_add_teams_meeting=1)
@@ -562,12 +564,17 @@ class TestOutlookEditsSurviveAPush(GraphTestCase):
 
 	def setUp(self):
 		super().setUp()
+		# The confirmed outbound times and the reply below refer to the same UTC slot.
+		zone = patch.object(sync, "get_system_timezone", return_value="UTC")
+		zone.start()
+		self.addCleanup(zone.stop)
 		self.xavier = _ensure_user("m365-b2-xavier@example.com")
 		self.fake = FakeGraph(
 			{
 				("POST", f"{GRAPH}/me/events"): {"id": self.ID},
 				("PATCH", f"{GRAPH}/me/events/{self.ID}"): {"id": self.ID},
-				("GET", f"{GRAPH}/me/events/{self.ID}?$select=attendees"): {
+				("GET", f"{GRAPH}/me/events/{self.ID}"): {
+					"id": self.ID, "@odata.etag": "v1", "subject": "Design review",
 					"attendees": [
 						ms_attendee("Xavier", self.xavier, "accepted"),
 						ms_attendee("Yusuf (added in Outlook)", "yusuf@partner.example"),
@@ -611,7 +618,7 @@ class TestOutlookEditsSurviveAPush(GraphTestCase):
 		with patch.object(frappe, "enqueue"):
 			event.save()
 		with self._network(self.fake):
-			sync.patch_event_in_graph(self.event.name)
+			sync.patch_event_in_graph(**self._job(event))
 
 	def test_an_attendee_reply_pulled_from_outlook_does_not_cause_a_patch(self):
 		"""Regression (#19): the pull saved the reply, and the same run's push sent Frappe's
@@ -650,7 +657,8 @@ class TestOutlookEditsSurviveAPush(GraphTestCase):
 	def test_an_attendee_added_in_outlook_survives_a_title_edit_in_frappe(self):
 		self._edit(subject="Design review (moved to Thursday)")
 
-		((method, url, body),) = self.fake.calls
+		self.assertEqual([c[0] for c in self.fake.calls], ["GET", "PATCH"])
+		((method, url, body),) = self.fake.of("PATCH")
 		self.assertEqual((method, url), ("PATCH", f"{GRAPH}/me/events/{self.ID}"))
 		self.assertEqual(body, {"subject": "Design review (moved to Thursday)"})
 
@@ -661,7 +669,7 @@ class TestOutlookEditsSurviveAPush(GraphTestCase):
 		with patch.object(frappe, "enqueue"):
 			event.save()
 		with self._network(self.fake):
-			sync.patch_event_in_graph(self.event.name)
+			sync.patch_event_in_graph(**self._job(event))
 
 		self.assertEqual([c[0] for c in self.fake.calls], ["GET", "PATCH"])
 		body = self.fake.calls[1][2]
@@ -677,12 +685,14 @@ class TestOutlookEditsSurviveAPush(GraphTestCase):
 		with patch.object(frappe, "enqueue"):
 			event.save()
 		with self._network(self.fake):
-			sync.patch_event_in_graph(self.event.name)
+			sync.patch_event_in_graph(**self._job(event))
 
 		body = self.fake.of("PATCH")[0][2]
 		self.assertEqual([a["emailAddress"]["address"] for a in body["attendees"]], ["yusuf@partner.example"])
 
 	def test_an_event_from_before_the_fix_gets_its_state_from_the_version_before_the_edit(self):
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, "sync_generation", None)
+		self.calendar.reload()
 		frappe.db.set_value(
 			"Event", self.event.name, "custom_microsoft_sync_state", None, update_modified=False
 		)
@@ -812,20 +822,32 @@ class TestOurSeriesFollowsOutlook(GraphTestCase):
 		self.assertEqual(len(fake.calls), 1, "nothing to ask about a series Graph never confirmed")
 
 	def test_a_title_edit_does_not_resend_the_recurrence(self):
-		fake = FakeGraph({("PATCH", f"{GRAPH}/me/events/{self.MASTER}"): {"id": self.MASTER}})
+		self.enterContext(patch.object(frappe.db, "commit"))
+		remote = {
+			"id": self.MASTER, "@odata.etag": "v1", "subject": self.series.subject,
+			"recurrence": sync._recurrence(self.series),
+		}
+		fake = FakeGraph({
+			("GET", f"{GRAPH}/me/events/{self.MASTER}"): remote,
+			("PATCH", f"{GRAPH}/me/events/{self.MASTER}"): {"id": self.MASTER},
+		})
 		state = sync._sync_state_of(sync._event_to_graph_body(self.series))
 		sync._write_sync_state(self.series.name, state)
 
 		event = frappe.get_doc("Event", self.series.name)
 		event.subject = "Daily standup"
-		with self._network(fake):
-			sync._patch_in_graph(CALENDAR, event)
+		with self._network(fake), patch.object(frappe, "enqueue"):
+			event.save()
+			sync._patch_in_graph(CALENDAR, event.name, self.MASTER, sync.binding.identity(self.calendar))
+			event.reload()
 		self.assertEqual(fake.of("PATCH")[0][2], {"subject": "Daily standup"})
 
 		event.thursday = 1
 		fake.calls.clear()
-		with self._network(fake):
-			sync._patch_in_graph(CALENDAR, event)
+		with self._network(fake), patch.object(frappe, "enqueue"):
+			event.save()
+			sync._patch_in_graph(CALENDAR, event.name, self.MASTER, sync.binding.identity(self.calendar))
+			event.reload()
 		body = fake.of("PATCH")[0][2]
 		self.assertEqual(sorted(body), ["recurrence"])
 		self.assertIn("thursday", body["recurrence"]["pattern"]["daysOfWeek"])
@@ -888,36 +910,25 @@ class TestMovingAndUnticking(GraphTestCase):
 				}
 				method(**kwargs)
 
-	def test_changing_the_calendar_recreates_the_event_in_the_new_mailbox(self):
-		"""Regression (#28): the old id was kept, so every patch to the new mailbox was a 404."""
+	def test_a_linked_event_cannot_be_moved_even_while_unticking(self):
 		event = self._quiet_event("AAMk-in-first", subject="Move me")
-		fake = FakeGraph(
-			{
-				("DELETE", f"{GRAPH}/me/events/AAMk-in-first"): 204,
-				("POST", f"{GRAPH}/me/events"): {"id": "AAMk-in-second"},
-			}
-		)
-
-		event.reload()
-		event.custom_microsoft_calendar = OTHER_CALENDAR
-		with patch.object(frappe, "enqueue") as enqueued, self._network(fake):
-			event.save()
-		self.assertEqual(fake.calls, [], "nothing is sent before the save commits")
-		self.assertFalse(frappe.db.get_value("Event", event.name, "custom_microsoft_event_id"))
-
-		self._run_jobs(enqueued, fake)
-
-		self.assertEqual(fake.tokens, [("DELETE", "token-first"), ("POST", "token-second")])
-		self.assertEqual(
-			[c[:2] for c in fake.calls],
-			[
-				("DELETE", f"{GRAPH}/me/events/AAMk-in-first"),
-				("POST", f"{GRAPH}/me/events"),
-			],
-		)
-		self.assertEqual(
-			frappe.db.get_value("Event", event.name, "custom_microsoft_event_id"), "AAMk-in-second"
-		)
+		fake = FakeGraph()
+		for sync_enabled in (1, 0):
+			event.reload()
+			stored = event.custom_microsoft_sync_state
+			event.custom_microsoft_calendar = OTHER_CALENDAR
+			event.custom_sync_with_microsoft_calendar = sync_enabled
+			with patch.object(frappe, "enqueue") as enqueued, self._network_by_token(fake):
+				with self.assertRaisesRegex(frappe.ValidationError, "original Microsoft Calendar"):
+					event.save()
+			enqueued.assert_not_called()
+			self.assertEqual(fake.calls, [])
+			self.assertEqual(fake.tokens, [])
+			event.reload()
+			self.assertEqual(event.custom_microsoft_calendar, CALENDAR)
+			self.assertEqual(event.custom_microsoft_event_id, "AAMk-in-first")
+			self.assertTrue(event.custom_sync_with_microsoft_calendar)
+			self.assertEqual(event.custom_microsoft_sync_state, stored)
 
 	def test_an_ordinary_edit_does_not_move_anything(self):
 		event = self._quiet_event("AAMk-stays", subject="Stay")

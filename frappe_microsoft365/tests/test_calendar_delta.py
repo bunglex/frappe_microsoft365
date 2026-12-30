@@ -140,10 +140,14 @@ class TestCalendarDelta(SyncTestCase):
 			"custom_microsoft_pending_changes": json.dumps(pending),
 		})
 		remote = occurrence(subject="Competing")
+		previous = self.calendar.reload().delta_link
 		with patch.object(graph, "graph_request", return_value=remote):
-			self._pull_with([partial()])
+			with self.assertRaisesRegex(sync.MsGraphError, "retained"):
+				self._pull_with([partial()], delta_link="blocked-by-conflict")
+		self.assertEqual(self.calendar.reload().delta_link, previous)
 		event.reload()
 		self.assertEqual(event.subject, "Local")
+		self.assertTrue(event.custom_microsoft_pending_error)
 		with self.assertRaisesRegex(frappe.ValidationError, "conflict"):
 			sync._imported_patch_body(sync._pending_imported_changes(event),
 				sync._pending_imported_base(event), remote)

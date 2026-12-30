@@ -32,6 +32,7 @@ SERVER_MANAGED_FIELDS = (
 	# is still the same mailbox, so neither may be typed in.
 	"authorized_scopes",
 	"microsoft_account_id",
+	"sync_generation",
 	"authorization_error",
 )
 
@@ -62,6 +63,17 @@ class MicrosoftCalendar(Document):
 
 	def validate(self):
 		self._keep_server_managed_fields()
+		before = self.get_doc_before_save()
+		if before and before.get("microsoft_account_id"):
+			if before.user != self.user:
+				frappe.throw(_("A connected Microsoft Calendar cannot be assigned to another user."))
+			# A Desk save must never substitute a mailbox underneath existing
+			# links or grant a disconnected calendar permission to send.
+			for field in (
+				"authorized", "ms_calendar_id", "ms_calendar_name", "access_token", "refresh_token",
+				"token_expiry", "oauth_state", "oauth_state_expiry",
+			):
+				self.set(field, before.get(field))
 		self._validate_sync_window()
 
 	def _validate_sync_window(self):
@@ -121,6 +133,8 @@ class MicrosoftCalendar(Document):
 			) or {}
 		for fieldname in fieldnames:
 			self.set(fieldname, stored.get(fieldname))
+		if self.is_new() and meta.has_field("sync_generation"):
+			self.sync_generation = frappe.generate_hash(length=32)
 
 	def get_access_token(self):
 		return graph.get_valid_access_token(self.name)
@@ -178,8 +192,10 @@ def callback(
 				_("This sign-in link is not valid any more. Click Authorize again to start a fresh one.")
 			)
 
-		doc = frappe.get_doc("Microsoft Calendar", name)
+		doc = frappe.get_doc("Microsoft Calendar", name, for_update=True)
 		_check_owner(doc)
+		if not state or doc.oauth_state != state:
+			raise MicrosoftAuthError(_("This sign-in link has already been used."))
 
 		if not doc.oauth_state_expiry or get_datetime(doc.oauth_state_expiry) < now_datetime():
 			frappe.db.set_value("Microsoft Calendar", name, "oauth_state", "", update_modified=False)
@@ -189,16 +205,22 @@ def callback(
 				_("This sign-in link has expired. Click Authorize again.")
 			)
 
+		if not doc.meta.has_field("sync_generation"):
+			raise MicrosoftAuthError(_("Update the Microsoft Calendar schema before connecting a mailbox."))
 		result = graph.exchange_code(code)
-		previous = frappe.db.get_value(
-			"Microsoft Calendar", name, _existing_fields("microsoft_account_id", "microsoft_user_email"),
-			as_dict=True,
-		) or {}
+		previous = doc
+		# An incomplete exchange must never leave the last mailbox's refresh
+		# token paired with a different account's access token.
+		if not result.get("access_token") or not result.get("refresh_token"):
+			raise MicrosoftAuthError(_("Microsoft did not complete the sign-in. Please authorise again."))
 		# Committed below together with everything else a sign-in changes, so a failure part-way
 		# can never leave the new account's tokens on the old account's sync state.
-		graph._store_tokens(name, result, commit=False)
-		me = _whoami_or_none(name)
+		with graph.calendar_transaction(name):
+			graph._store_tokens(name, result, commit=False)
+			me = _whoami_or_none(name)
 		account_id = _account_id(result, me)
+		if not account_id or ((me or {}).get("id") and me["id"].lower() != account_id.lower()):
+			raise MicrosoftAuthError(_("Could not verify the Microsoft account. Please authorise again."))
 
 		updates = {
 			"authorized": 1,
@@ -206,8 +228,10 @@ def callback(
 			"oauth_state_expiry": None,
 			"authorization_error": "",
 			"authorized_scopes": " ".join(result.get("requested_scopes") or graph.get_scopes()),
-			"microsoft_account_id": account_id or previous.get("microsoft_account_id") or "",
+			"microsoft_account_id": account_id,
 		}
+		if not previous.get("microsoft_account_id"):
+			updates["sync_generation"] = frappe.generate_hash(length=32)
 		switched = _is_another_account(previous, account_id, result, me)
 		if switched:
 			updates.update(ACCOUNT_SYNC_STATE)
@@ -218,16 +242,22 @@ def callback(
 		unlinked = _unlink_events_of_previous_account(name) if switched else 0
 		if switched:
 			_note_account_switch(name, previous, updates.get("microsoft_user_email"), unlinked)
-		# OAuth callback is a GET; without this the tokens we just stored would be discarded.
-		frappe.db.commit()  # nosemgrep
-
-		# best-effort: fill account email + default calendar
+		# A second sign-in must not interleave between the account switch and
+		# saving its default calendar. Keep the same connection lock until commit.
 		try:
-			_fill_account_details(name, me)
+			with graph.calendar_transaction(name):
+				_fill_account_details(name, me)
 		except Exception:
 			frappe.log_error(title="MS Calendar post-auth detail fetch failed")
+		# OAuth callback is a GET. Commit the verified account, tokens and links together.
+		frappe.db.commit()  # nosemgrep
 
 	except Exception as e:
+		# The failure page commits the diagnostic. Never commit partially exchanged
+		# tokens, a changed generation or only some of the old mailbox's detachments.
+		frappe.db.rollback()
+		if name:
+			graph.clear_token_cache(name)
 		_render_auth_failure(name, e)
 		return
 
@@ -339,51 +369,35 @@ def _is_another_account(previous, account_id, result, me):
 def _unlink_events_of_previous_account(calendar_name):
 	"""Detach the Events this connection had created in the previous account's mailbox.
 
-	Their Microsoft ids name events in the OLD mailbox. Left alone, every edit would PATCH the
-	new account with an id it does not have (404); cleared but still ticked, the next push would
-	create each one again in the new mailbox and send every attendee a second invitation. So the
-	link is dropped and the tick taken off: the meetings stay in the old mailbox, the Frappe
-	Events stay as they are, and ticking one again sends it to the new account on purpose.
-
-	Events pulled from the old mailbox are detached and unticked.
-	Their original Microsoft IDs and pending edits are retained as historical data.
+	Retain identifiers, links, baselines and edits as historical data. Also detach
+	unsent Events so that an old approval cannot become a first send on a new account.
 	"""
-	filters = {
-		"custom_microsoft_calendar": calendar_name,
-		"custom_pulled_from_microsoft": 0,
-		"custom_microsoft_event_id": ["is", "set"],
-	}
+	frappe.db.set_value(
+		"Microsoft Calendar", calendar_name, "sync_generation", frappe.generate_hash(length=32),
+		update_modified=False,
+	)
 	if not frappe.db.has_column("Event", "custom_microsoft_event_id"):
 		return 0
-	names = frappe.get_all("Event", filters=filters, pluck="name")
-	for event_name in names:
-		frappe.db.set_value(
-			"Event",
-			event_name,
-			{"custom_microsoft_event_id": None, "custom_sync_with_microsoft_calendar": 0},
-			update_modified=False,
-		)
-	# Imported events also become detached history when a
-	# connection changes to a different Microsoft mailbox.
-	mirrors = frappe.get_all(
-		"Event",
-		filters={
-			"custom_microsoft_calendar": calendar_name,
-			"custom_pulled_from_microsoft": 1,
-		},
-		pluck="name",
-	)
-
 	meta = frappe.get_meta("Event")
-
-	for event_name in mirrors:
+	fields = [field for field in (
+		"custom_sync_with_microsoft_calendar", "custom_microsoft_event_id", "custom_pulled_from_microsoft",
+		"custom_microsoft_pending_changes", "custom_microsoft_sync_state",
+	) if meta.has_field(field)]
+	rows = frappe.db.get_values(
+		"Event",
+		filters={"custom_microsoft_calendar": calendar_name},
+		fieldname=["name", *fields],
+		as_dict=True,
+		for_update=True,
+	)
+	detached = 0
+	for row in rows:
+		if not any(row.get(field) for field in fields):
+			continue
 		updates = {
 			"custom_sync_with_microsoft_calendar": 0,
 			"custom_microsoft_calendar": None,
 		}
-
-		if meta.has_field("custom_microsoft_is_organizer"):
-			updates["custom_microsoft_is_organizer"] = ""
 
 		if meta.has_field("custom_microsoft_pending_error"):
 			updates["custom_microsoft_pending_error"] = (
@@ -393,12 +407,13 @@ def _unlink_events_of_previous_account(calendar_name):
 
 		frappe.db.set_value(
 			"Event",
-			event_name,
+			row.name,
 			updates,
 			update_modified=False,
 		)
+		detached += 1
 
-	return len(names)
+	return detached
 
 
 def _note_account_switch(calendar_name, previous, new_email, unlinked):
@@ -409,8 +424,8 @@ def _note_account_switch(calendar_name, previous, new_email, unlinked):
 	).format(new_email or _("unknown"), previous.get("microsoft_user_email") or _("unknown"))
 	if unlinked:
 		text += " " + _(
-			"{0} Event(s) created in the previous account's calendar were unlinked and no longer "
-			"sync; tick Sync with Microsoft Calendar on one to send it to the new account."
+			"{0} Event(s) were detached. Review unsent edits against the original mailbox. "
+			"Linked appointments cannot be transferred."
 		).format(unlinked)
 	try:
 		frappe.get_doc("Microsoft Calendar", calendar_name).add_comment("Info", text)
@@ -435,8 +450,6 @@ def _fill_account_details(calendar_name, me=None):
 			updates["ms_calendar_name"] = default.get("name")
 	if updates:
 		frappe.db.set_value("Microsoft Calendar", calendar_name, updates)
-		# Still inside the GET callback request, which Frappe does not auto-commit.
-		frappe.db.commit()  # nosemgrep
 
 
 @frappe.whitelist()

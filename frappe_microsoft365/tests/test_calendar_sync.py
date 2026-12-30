@@ -73,6 +73,8 @@ class SyncTestCase(BaseTestCase):
 				"push_to_microsoft_calendar": 0,
 			}
 		).insert(ignore_permissions=True)
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, "microsoft_account_id", "synthetic-owner")
+		self.calendar.reload()
 
 	def tearDown(self):
 		self._cleanup_events()
@@ -116,7 +118,31 @@ class SyncTestCase(BaseTestCase):
 		if ms_id:
 			values["custom_microsoft_event_id"] = ms_id
 		values.update(kwargs)
-		return frappe.get_doc(values).insert(ignore_permissions=True)
+		if not values.get("custom_microsoft_event_id"):
+			return frappe.get_doc(values).insert(ignore_permissions=True)
+		# Seed a previously confirmed provider link as the connector does, never
+		# via a client-supplied identifier on an ordinary new Event.
+		with patch.dict(frappe.flags, in_microsoft_sync=True):
+			event = frappe.get_doc(values).insert(ignore_permissions=True)
+		state = sync._sync_state_of(sync._event_to_graph_body(event))
+		state["_binding"] = sync.binding.stamp(self.calendar, event.custom_microsoft_event_id, False)
+		sync._write_sync_state(event.name, state, event)
+		return event
+
+	def _complete_post(self, event, created, calendar=CALENDAR):
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, "push_to_microsoft_calendar", 1)
+		return sync._store_graph_response(
+			event.name, created, calendar,
+			state=sync._sync_state_of(sync._event_to_graph_body(event.reload())),
+			connection=sync.binding.identity(self.calendar),
+		)
+
+	def _job(self, event, **overrides):
+		return {
+			"event_name": event.name, "calendar_name": CALENDAR, "event_owner": event.owner,
+			"ms_event_id": event.custom_microsoft_event_id, "connection": sync.binding.identity(self.calendar),
+			**overrides,
+		}
 
 	def _event_for(self, ms_id):
 		name = frappe.db.get_value("Event", {"custom_microsoft_event_id": ms_id}, "name")
@@ -311,18 +337,20 @@ class TestPrefetch(SyncTestCase):
 		)
 
 	def test_the_prefetch_is_chunked_rather_than_one_enormous_in_clause(self):
-		with patch.object(frappe, "get_all", return_value=[]) as mocked:
-			sync._existing_event_map([f"ms-bulk-{n}" for n in range(1201)])
+		with patch.object(frappe.qb, "get_query", wraps=frappe.qb.get_query) as mocked:
+			sync._existing_event_map(self.calendar, [f"ms-bulk-{n}" for n in range(1201)])
 
 		self.assertEqual(mocked.call_count, 3)
 		for call in mocked.call_args_list:
+			self.assertTrue(call.kwargs["for_update"])
+			self.assertEqual(call.kwargs["filters"]["custom_microsoft_calendar"], CALENDAR)
 			ids = call[1]["filters"]["custom_microsoft_event_id"][1]
 			self.assertLessEqual(len(ids), sync.PREFETCH_CHUNK)
 
 	def test_an_id_we_have_never_seen_is_simply_absent_from_the_map(self):
 		sync._upsert_event(self.calendar, ms_event(event_id="ms-known"))
 
-		mapping = sync._existing_event_map(["ms-known", "ms-unknown", None, ""])
+		mapping = sync._existing_event_map(self.calendar, ["ms-known", "ms-unknown", None, ""])
 
 		self.assertEqual(list(mapping), ["ms-known"])
 
@@ -536,7 +564,7 @@ class TestScheduledFanOut(SyncTestCase):
 		with patch.object(graph, "graph_delta", return_value=([ms_event()], "DELTA-JOB", None)), patch.object(
 			frappe.db, "commit"
 		), patch.object(frappe, "publish_realtime") as published:
-			result = sync.run_sync_job(CALENDAR, notify_user="Administrator")
+			result = sync.run_sync_job(CALENDAR, connection=sync.binding.identity(self.calendar), notify_user="Administrator")
 
 		self.assertTrue(result["ok"])
 		self.assertIsNotNone(self._event_for("ms-1"))
@@ -552,7 +580,7 @@ class TestScheduledFanOut(SyncTestCase):
 		with patch.object(graph, "graph_delta", return_value=([], "DELTA-OWNER", None)), patch.object(
 			frappe.db, "commit"
 		), patch.object(frappe, "publish_realtime") as published:
-			sync.run_sync_job(CALENDAR)
+			sync.run_sync_job(CALENDAR, connection=sync.binding.identity(self.calendar))
 
 		self.assertEqual(published.call_args[1]["user"], "Administrator")
 
@@ -618,7 +646,7 @@ class TestEventSaveOffRequest(SyncTestCase):
 		jobs = self._jobs_for(enqueued, "patch_event_in_graph")
 		self.assertEqual(len(jobs), 1)
 		self.assertEqual(jobs[0][1]["event_name"], event.name)
-		self.assertEqual(jobs[0][1]["job_id"], f"m365-event-patch-{event.name}")
+		self.assertEqual(jobs[0][1]["job_id"], f"m365-event-patch-{event.name}-{sync.binding.identity(self.calendar)[:16]}")
 		# ...and not before the save it belongs to has actually committed.
 		self.assertTrue(jobs[0][1]["enqueue_after_commit"])
 
@@ -637,10 +665,18 @@ class TestEventSaveOffRequest(SyncTestCase):
 	def test_the_queued_patch_sends_the_event_as_it_stands_when_it_runs(self):
 		"""Not a snapshot: the Event can be edited again before a worker picks the job up."""
 		event = self._linked_event("ms-late")
-		frappe.db.set_value("Event", event.name, "subject", "Edited again while queued")
+		with patch.object(frappe, "enqueue"):
+			event.subject = "First approved edit"
+			event.save()
+			job = self._job(event)
+			event.subject = "Edited again while queued"
+			event.save()
+		remote = {"id": "ms-late", "subject": "Local meeting", "@odata.etag": "v1"}
+		with patch.object(graph, "graph_request", side_effect=[remote, {"id": "ms-late"}]) as mocked:
+			sync.patch_event_in_graph(**job)
 
-		with patch.object(graph, "graph_request", return_value={}) as mocked:
-			sync.patch_event_in_graph(event.name)
+		self.assertEqual([call.args[0] for call in mocked.call_args_list], ["GET", "PATCH"])
+		self.assertEqual(mocked.call_args.kwargs["headers"]["If-Match"], "v1")
 
 		self.assertEqual(mocked.call_args[0][0], "PATCH")
 		self.assertIn("ms-late", mocked.call_args[0][1])
@@ -653,7 +689,7 @@ class TestEventSaveOffRequest(SyncTestCase):
 			frappe.delete_doc("Event", name, force=True, ignore_permissions=True)
 
 		with patch.object(graph, "graph_request") as mocked:
-			sync.patch_event_in_graph(name)
+			sync.patch_event_in_graph(**self._job(event, event_name=name))
 
 		mocked.assert_not_called()
 
@@ -662,7 +698,7 @@ class TestEventSaveOffRequest(SyncTestCase):
 		frappe.db.set_value("Event", event.name, "custom_sync_with_microsoft_calendar", 0)
 
 		with patch.object(graph, "graph_request") as mocked:
-			sync.patch_event_in_graph(event.name)
+			sync.patch_event_in_graph(**self._job(event))
 
 		mocked.assert_not_called()
 
@@ -670,13 +706,16 @@ class TestEventSaveOffRequest(SyncTestCase):
 		"""in_microsoft_sync lives in the request that set it; a worker starts without it."""
 		event = self._linked_event("ms-loop")
 		seen = {}
+		with patch.object(frappe, "enqueue"):
+			event.subject = "Authorised edit"
+			event.save()
 
 		def remember(*args, **kwargs):
 			seen["flag"] = frappe.flags.in_microsoft_sync
-			return {}
+			return {"id": "ms-loop", "subject": "Local meeting", "@odata.etag": "v1"}
 
 		with patch.object(graph, "graph_request", side_effect=remember):
-			sync.patch_event_in_graph(event.name)
+			sync.patch_event_in_graph(**self._job(event))
 
 		self.assertTrue(seen["flag"])
 		self.assertFalse(frappe.flags.in_microsoft_sync)
@@ -696,12 +735,15 @@ class TestEventSaveOffRequest(SyncTestCase):
 		self.assertEqual(jobs[0][1]["calendar_name"], CALENDAR)
 		self.assertEqual(jobs[0][1]["ms_event_id"], "ms-bye")
 		self.assertEqual(jobs[0][1]["event_owner"], "Administrator")
-		self.assertEqual(jobs[0][1]["job_id"], "m365-event-delete-ms-bye")
+		self.assertEqual(jobs[0][1]["job_id"], f"m365-event-delete-{sync.binding.digest(sync.binding.identity(self.calendar), 'ms-bye')}")
 		self.assertTrue(jobs[0][1]["enqueue_after_commit"])
 
 	def test_the_queued_delete_runs_with_no_event_left_to_read(self):
 		with patch.object(graph, "graph_request") as mocked:
-			sync.delete_event_in_graph(CALENDAR, "ms-already-deleted", event_owner="Administrator")
+			sync.delete_event_in_graph(
+				CALENDAR, "ms-already-deleted", event_owner="Administrator", event_name="absent",
+				connection=sync.binding.identity(self.calendar),
+			)
 
 		self.assertEqual(mocked.call_args[0][0], "DELETE")
 		self.assertIn("ms-already-deleted", mocked.call_args[0][1])
@@ -730,7 +772,9 @@ class TestEventSaveOffRequest(SyncTestCase):
 		self._linked_event("ms-still-here")
 
 		with patch.object(graph, "graph_request") as mocked:
-			sync.delete_event_in_graph(CALENDAR, "ms-still-here")
+			sync.delete_event_in_graph(
+				CALENDAR, "ms-still-here", "Administrator", sync.binding.identity(self.calendar), "absent"
+			)
 
 		mocked.assert_not_called()
 
@@ -822,8 +866,13 @@ class TestSyncCost(SyncTestCase):
 
 
 class TestPush(SyncTestCase):
+	def _enable_push(self):
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, "push_to_microsoft_calendar", 1)
+		self.calendar.reload()
+
 	def test_new_local_event_is_created_in_graph(self):
 		event = self._local_event()
+		self._enable_push()
 
 		with patch.object(graph, "graph_request", return_value={"id": "ms-created"}) as mocked, patch.object(
 			frappe.db, "commit"
@@ -837,11 +886,13 @@ class TestPush(SyncTestCase):
 
 	def test_event_edited_while_offline_is_patched(self):
 		"""doc_events cannot fire while Graph is unreachable; the next sync must catch up."""
-		self._local_event(ms_id="ms-edited")
+		event = self._local_event(ms_id="ms-edited")
+		event.subject = "Edited while offline"
+		event.save()
 		frappe.db.set_value("Microsoft Calendar", CALENDAR, "last_sync", add_to_date(now_datetime(), hours=-1))
-		self.calendar.reload()
-
-		with patch.object(graph, "graph_request", return_value={}) as mocked, patch.object(
+		self._enable_push()
+		remote = {"id": "ms-edited", "@odata.etag": "v1", "subject": "Local meeting"}
+		with patch.object(graph, "graph_request", side_effect=[remote, {"id": "ms-edited"}]) as mocked, patch.object(
 			frappe.db, "commit"
 		):
 			pushed = sync._push(self.calendar)
@@ -850,6 +901,7 @@ class TestPush(SyncTestCase):
 		self.assertEqual(mocked.call_args[0][0], "PATCH")
 
 	def test_mirrored_events_are_never_pushed_back(self):
+		self._enable_push()
 		self._pull_with([ms_event(event_id="ms-mirror")])
 
 		with patch.object(graph, "graph_request") as mocked, patch.object(frappe.db, "commit"):
@@ -940,7 +992,7 @@ class TestTeamsMeetings(SyncTestCase):
 			"onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/abc"},
 		}
 
-		sync._store_graph_response(event.name, created)
+		self.assertTrue(self._complete_post(event, created))
 
 		event.reload()
 		self.assertEqual(event.custom_microsoft_event_id, "ms-teams-1")
@@ -1238,10 +1290,15 @@ class TestDuplicateGuard(SyncTestCase):
 		event = self._local_event()
 		created = {"id": "ms-orphan", "webLink": "https://outlook.office365.com/x"}
 
-		with patch.object(
-			frappe.db, "set_value", side_effect=Exception("Data too long for column")
-		), patch.object(graph, "graph_request") as mocked:
-			stored = sync._store_graph_response(event.name, created, CALENDAR)
+		set_value = frappe.db.set_value
+
+		def fail_link(doctype, *args, **kwargs):
+			if doctype == "Event":
+				raise Exception("Data too long for column")
+			return set_value(doctype, *args, **kwargs)
+
+		with patch.object(frappe.db, "set_value", side_effect=fail_link), patch.object(graph, "graph_request") as mocked:
+			stored = self._complete_post(event, created)
 
 		self.assertFalse(stored)
 		mocked.assert_called_once()
@@ -1252,10 +1309,17 @@ class TestDuplicateGuard(SyncTestCase):
 		"""A write can be accepted and still not come back the same (truncation, sanitising)."""
 		event = self._local_event()
 
-		with patch.object(frappe.db, "set_value"), patch.object(
-			frappe.db, "get_value", return_value="something-else"
-		), patch.object(graph, "graph_request") as mocked:
-			stored = sync._store_graph_response(event.name, {"id": "ms-truncated"}, CALENDAR)
+		get_value = frappe.db.get_value
+
+		def truncated(doctype, name=None, fieldname="name", *args, **kwargs):
+			result = get_value(doctype, name, fieldname, *args, **kwargs)
+			if doctype == "Event" and isinstance(fieldname, list) and "custom_microsoft_sync_state" in fieldname:
+				result.custom_microsoft_event_id = "something-else"
+			return result
+
+		with patch.object(frappe.db, "get_value", side_effect=truncated), patch.object(graph, "graph_request") as mocked:
+			stored = self._complete_post(event, {"id": "ms-truncated"})
+		self.assertFalse(event.reload().custom_microsoft_event_id)
 
 		self.assertFalse(stored)
 		self.assertEqual(mocked.call_args[0][0], "DELETE")
@@ -1264,7 +1328,7 @@ class TestDuplicateGuard(SyncTestCase):
 		event = self._local_event()
 
 		with patch.object(graph, "graph_request") as mocked:
-			stored = sync._store_graph_response(event.name, {"id": "ms-fine"}, CALENDAR)
+			stored = self._complete_post(event, {"id": "ms-fine"})
 
 		self.assertTrue(stored)
 		mocked.assert_not_called()
@@ -1274,10 +1338,9 @@ class TestDuplicateGuard(SyncTestCase):
 	def test_without_a_calendar_it_reports_rather_than_guessing(self):
 		event = self._local_event()
 
-		with patch.object(
-			frappe.db, "set_value", side_effect=Exception("boom")
-		), patch.object(graph, "graph_request") as mocked:
-			stored = sync._store_graph_response(event.name, {"id": "ms-x"})
+		with patch.object(graph, "graph_request") as mocked:
+			stored = self._complete_post(event, {"id": "ms-x"}, calendar=None)
+		self.assertFalse(event.reload().custom_microsoft_event_id)
 
 		self.assertFalse(stored)
 		mocked.assert_not_called()
@@ -1345,18 +1408,10 @@ class TestADeadQueueDoesNotEatTheWork(SyncTestCase):
 		with patch.object(sync.background, "health", return_value=HEALTHY_QUEUE), patch.object(
 			frappe, "enqueue"
 		), patch.object(graph, "graph_request"):
-			event = frappe.get_doc(
-				{
-					"doctype": "Event",
-					"subject": "Standup",
-					"starts_on": add_to_date(now_datetime(), hours=1),
-					"ends_on": add_to_date(now_datetime(), hours=2),
-					"event_type": "Private",
-					"custom_sync_with_microsoft_calendar": 1,
-					"custom_microsoft_calendar": CALENDAR,
-					"custom_microsoft_event_id": ms_id,
-				}
-			).insert(ignore_permissions=True)
+			event = self._local_event(
+				ms_id=ms_id, subject="Standup",
+				starts_on=add_to_date(now_datetime(), hours=1), ends_on=add_to_date(now_datetime(), hours=2),
+			)
 		self.addCleanup(self._forget, event.name)
 		return event
 
@@ -1597,9 +1652,9 @@ class TestPulledEventsBelongToTheirPerson(SyncTestCase):
 		frappe.clear_document_cache("Microsoft Calendar", CALENDAR)
 		self.calendar.reload()
 
-		name = self._pull_one()
-
-		self.assertTrue(frappe.db.get_value("Event", name, "owner"))
+		with self.assertRaisesRegex(MsGraphError, "cannot be verified"):
+			self._pull_one()
+		self.assertFalse(self._event_for("AAMk-owner-1"))
 
 
 class TestRecurrenceReachesOutlook(SyncTestCase):
@@ -1703,7 +1758,7 @@ class TestOurOwnSeriesDoesNotComeBack(SyncTestCase):
 		}
 
 	def test_an_occurrence_of_a_series_we_pushed_is_skipped(self):
-		pushed = self._local_event(ms_id="AAMk-series-master-1")
+		pushed = self._local_event(ms_id="AAMk-series-master-1", repeat_this_event=1, repeat_on="Daily")
 		self.assertTrue(pushed)
 
 		frappe.flags.in_microsoft_sync = True
@@ -1794,7 +1849,8 @@ class TestEventsOnlyGoToTheirOwnersCalendar(SyncTestCase):
 			event = self._local_event()
 			# An ordinary event is created once its save has committed (#27): run that job.
 			(job,) = [c for c in enqueued.call_args_list if "create_event_in_graph" in str(c)]
-			sync.create_event_in_graph(job[1]["event_name"])
+			self.assertEqual(job.kwargs["connection"], sync.binding.identity(self.calendar))
+			sync.create_event_in_graph(**self._job(event))
 
 		self.assertEqual(mocked.call_args[0][0], "POST")
 		self.assertEqual(frappe.db.get_value("Event", event.name, "custom_microsoft_event_id"), "ms-own")
@@ -1820,12 +1876,12 @@ class TestEventsOnlyGoToTheirOwnersCalendar(SyncTestCase):
 		self._give_calendar_to(self.colleague)
 
 		with patch.object(graph, "graph_request") as mocked:
-			sync.patch_event_in_graph(event.name)
+			sync.patch_event_in_graph(**self._job(event))
 
 		mocked.assert_not_called()
 
 	def test_a_save_after_the_calendar_changed_hands_sends_nothing(self):
-		"""on_update re-checks: other code can save with validation skipped."""
+		"""Even a save that skips ordinary validation must reject an unauthorised change."""
 		with patch.object(frappe, "enqueue"), patch.object(graph, "graph_request"):
 			event = self._local_event(ms_id="ms-skip-validate")
 		self._give_calendar_to(self.colleague)
@@ -1833,8 +1889,10 @@ class TestEventsOnlyGoToTheirOwnersCalendar(SyncTestCase):
 		event.subject = "Edited"
 		event.flags.ignore_validate = True
 		with patch.object(frappe, "enqueue") as enqueued, patch.object(graph, "graph_request") as mocked:
-			event.save(ignore_permissions=True)
+			with self.assertRaises(frappe.PermissionError):
+				event.save(ignore_permissions=True)
 
+		self.assertEqual(event.reload().subject, "Local meeting")
 		mocked.assert_not_called()
 		self.assertEqual(
 			[c for c in enqueued.call_args_list if "patch_event_in_graph" in str(c)], []
@@ -1873,7 +1931,7 @@ class TestEventsOnlyGoToTheirOwnersCalendar(SyncTestCase):
 		frappe.set_user(self.colleague)
 		with patch.object(frappe, "enqueue"), patch.object(graph, "graph_request", return_value={"id": "ms-mine"}):
 			event = self._local_event()
-			sync.create_event_in_graph(event.name)
+			sync.create_event_in_graph(**self._job(event))
 
 		with patch.object(frappe, "enqueue") as enqueued:
 			frappe.delete_doc("Event", event.name, force=True, ignore_permissions=True)
@@ -1901,7 +1959,13 @@ class TestEventsOnlyGoToTheirOwnersCalendar(SyncTestCase):
 		event.reload()
 		event.location = "Elsewhere"
 		with patch.object(graph, "graph_request") as mocked, patch.object(frappe, "enqueue"):
-			event.save(ignore_permissions=True)
+			with self.assertRaises(frappe.PermissionError):
+				event.save(ignore_permissions=True)
+			frappe.set_user(self.colleague)
+			event.reload()
+			event.location = "Elsewhere"
+			event.save()
+			self.assertEqual(event.reload().location, "Elsewhere")
 		mocked.assert_not_called()
 
 
