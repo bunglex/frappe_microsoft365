@@ -30,11 +30,19 @@ def has_generation(calendar):
 def _identity(calendar, provider_id):
 	account = (calendar.get("microsoft_account_id") or "").strip()
 	# Cached metadata may describe a column missing from the actual row.
-	if not account or not calendar.user or not calendar.creation or not has_generation(calendar):
+	if not account or not calendar.name or not calendar.user or not calendar.creation or not has_generation(calendar):
+		return None
+	# Earlier verified connections signed the empty generation for both SQL
+	# NULL and "". Only a present column can represent that original epoch.
+	# The first switch rotates it, even if the original account later returns.
+	generation = calendar.get("sync_generation")
+	if generation is None:
+		generation = ""
+	if not isinstance(generation, str) or generation != generation.strip():
 		return None
 	return digest(
 		calendar.name, calendar.user, account.lower(), provider_id,
-		str(calendar.creation), calendar.get("sync_generation") or "",
+		str(calendar.creation), generation,
 	)
 
 

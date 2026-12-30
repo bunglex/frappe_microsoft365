@@ -214,6 +214,26 @@ the reference, owner, original mailbox history and request time for joint
 review with the administrator and connector maintainer. Never manufacture
 approval evidence, delete the hold, cancel by ID alone or send a replacement.
 
+For an older verified calendar, a present version column containing SQL NULL
+or empty text represents the original connection. The signed approval and
+receipt must still match the calendar record name and creation time, owner,
+account, default calendar and that original version. A token refresh preserves
+this identity. A switch and return, a replacement record or a missing column
+cannot establish it. Keep the hold and check the original records with the
+administrator. Never populate or clear a version to make a receipt match.
+
+Reviews and confirmations for one owner run in sequence. If a simultaneous
+change invalidates a MariaDB snapshot, HTTP 409 (`TeamsReviewConflict`) asks
+for one fresh review of the same reference. If already resolved, use the
+signed decision. Otherwise compare the evidence again before confirming.
+Stop on a second conflict. Never repeat the Event save to resolve it.
+
+Run the normal migration with dispatch paused. On MariaDB, verify the
+non-unique `returned_id_index` (768-character prefix) and
+`transaction_id_index` on Microsoft Creation Intent. They limit locking
+reads to candidate claims. The checks still compare the entire ID across
+all owners. Retain both indexes during a paused rollback.
+
 Saved Events without a draft reference still use their Event key. A known
 authentication or rate-limit refusal can retry with the same transaction ID
 within the request. A definitive refusal or verified rollback compensation

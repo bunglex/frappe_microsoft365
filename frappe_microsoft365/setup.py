@@ -42,6 +42,11 @@ def setup():
 	from frappe_microsoft365 import capabilities
 
 	create_event_custom_fields()
+	if frappe.db.db_type == "mariadb":
+		# Keep competing Teams claim locks on the two matching ranges. The
+		# returned ID is text, so index a prefix and compare the full value.
+		frappe.db.add_index("Microsoft Creation Intent", ["returned_id(768)"])
+		frappe.db.add_index("Microsoft Creation Intent", ["transaction_id"])
 	ensure_event_id_collation()
 	ensure_event_location_capacity()
 	capabilities.ensure_enabled_capabilities()

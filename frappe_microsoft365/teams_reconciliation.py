@@ -124,12 +124,19 @@ def _local_claims(calendar, row, proof, attempt):
 	"""Lock current claims, including other calendars. Never treat a recycled name as identity."""
 	from frappe_microsoft365.microsoft_calendar_sync import _scoped_event_query
 
-	if frappe.db.sql(
-		"""select name from `tabMicrosoft Creation Intent`
-		where (returned_id=%s or transaction_id=%s) and name!=%s limit 1 for update""",
-		(row.returned_id, row.transaction_id, row.name),
-	):
-		_hold()
+	# A locking OR scan can lock every reservation, including other owners'.
+	# Keep both current reads global, even for completed or deleted Events.
+	for field in ("returned_id", "transaction_id"):
+		query = frappe.qb.get_query(
+			intent.DOCTYPE, fields=["name"], filters={field: row[field], "name": ["!=", row.name]},
+			limit=1, for_update=True,
+		)
+		if frappe.db.db_type == "mariadb":
+			index = frappe.db.get_index_name([field])
+			if frappe.db.has_index("tabMicrosoft Creation Intent", index):
+				query = query.force_index(index)
+		if query.run():
+			_hold()
 	names = frappe.db.sql(
 		"select name from tabEvent where name=%s or custom_microsoft_creation_attempt=%s for update",
 		(row.event_name, row.name),
@@ -176,24 +183,48 @@ def _local_claims(calendar, row, proof, attempt):
 	return outcome, linked, evidence
 
 
+class TeamsReviewConflict(frappe.ValidationError):
+	http_status_code = 409
+
+
 def _reconcile(reference, revision=None):
+	try:
+		return _locked_review(reference, revision)
+	except frappe.QueryDeadlockError as exc:
+		# MariaDB snapshot isolation rejects a locking read of a row changed
+		# since authentication (1020). Frappe groups this with deadlocks
+		# (1213). Let the request roll back and start a fresh review once.
+		if frappe.db.db_type != "mariadb" or getattr(exc.__cause__, "args", ())[:1] != (1020,):
+			raise
+		frappe.throw(_(
+			"Teams evidence changed during this request. Review the same reference once more. "
+			"If this continues, keep the reservation and contact your administrator."
+		), TeamsReviewConflict)
+
+
+def _locked_review(reference, revision):
 	if not isinstance(reference, str) or not re.fullmatch("[0-9a-f]{64}", reference):
+		_deny()
+	# Serialise this owner's reviews before taking *any* reservation lock.
+	# Otherwise a second reviewer can hold a claim the first needs to check
+	# while waiting for the first reviewer's User row.
+	user = frappe.session.user
+	if user == "Guest" or not frappe.db.get_value("User", user, "enabled", for_update=True):
 		_deny()
 	rows = frappe.db.sql(
 		"select * from `tabMicrosoft Creation Intent` where name=%s and owner=%s for update",
-		(reference, frappe.session.user), as_dict=True,
+		(reference, user), as_dict=True,
 	)
-	if not rows or rows[0].name != reference or rows[0].owner != frappe.session.user:
+	if not rows or rows[0].name != reference or rows[0].owner != user:
 		_deny()
 	row = rows[0]
-	if (
-		row.owner == "Guest" or not frappe.db.get_value("User", row.owner, "enabled", for_update=True)
-		or not frappe.has_permission("Event", "create")
-	):
+	if not frappe.has_permission("Event", "create"):
 		_deny()
 	proof, attempt = _receipt(row)
+	# The signed digest must match both the locked row and the credential
+	# snapshot, including record creation and the exact generation used to send.
 	calendar = binding.locked_calendar(proof["calendar"], row.connection_digest)
-	if not calendar or calendar.user != row.owner or not calendar.sync_generation:
+	if not calendar or calendar.user != row.owner:
 		_hold()
 	if not frappe.has_permission("Microsoft Calendar", "write", doc=calendar):
 		_deny()

@@ -5,9 +5,12 @@ import os
 import subprocess
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from unittest.mock import patch
 from urllib.parse import urlsplit
 
@@ -77,7 +80,9 @@ class Provider:
 		raise AssertionError((method, path))
 
 
-class TestTeamsReconciliation(BaseTestCase):
+class _ReconciliationCase(BaseTestCase):
+	owner = "Administrator"
+
 	def setUp(self):
 		super().setUp()
 		self.provider = Provider(Path(self.enterContext(TemporaryDirectory())) / "ledger")
@@ -87,7 +92,7 @@ class TestTeamsReconciliation(BaseTestCase):
 		self.events, self.references, self.acceptances = set(), set(), []
 		self.cal = frappe.get_doc(
 			doctype=CALENDAR, account_name="_Test Reconcile " + frappe.generate_hash(length=12),
-			user="Administrator", authorized=1, enabled=1, push_to_microsoft_calendar=1,
+			user=self.owner, authorized=1, enabled=1, push_to_microsoft_calendar=1,
 			pull_from_microsoft_calendar=1,
 		).insert()
 		self.addCleanup(self._clean)
@@ -200,6 +205,7 @@ class TestTeamsReconciliation(BaseTestCase):
 			self.assertEqual((record["outcome"], record["event"], record["appointment_id"]),
 				(outcome, event, before.returned_id))
 		self.assertEqual(audit["transaction_id"], before.transaction_id)
+		self.assertEqual(audit.pop("signature"), recovery._seal("teams-outcome", key, before.creation_proof, audit))
 		self.assertEqual(audit["actor"], "Administrator")
 		self.assertTrue(audit["resolved_at"])
 		self.assertTrue(audit["evidence"])
@@ -229,6 +235,137 @@ class TestTeamsReconciliation(BaseTestCase):
 		self.assertEqual(sync._upsert_event(self.cal, remote), "skipped")
 		frappe.db.commit()
 		return name
+
+
+class TestTeamsReconciliation(_ReconciliationCase):
+	def _older_calendar(self, generation):
+		self.cal.db_set("sync_generation", generation)
+		frappe.db.commit()
+		self.assertEqual(self.cal.reload().sync_generation, generation)
+		frappe.db.commit()  # End the fixture snapshot before the independent save request.
+		# The exact digest signed by 6.11 for both representations of the original connection.
+		return sync.binding.digest(
+			self.cal.name, self.cal.user, self.provider.account, self.provider.calendar,
+			str(self.cal.creation), "",
+		)
+
+	def test_older_calendar_failed_edit_and_insert(self):
+		for generation in (None, ""):
+			with self.subTest(generation=generation):
+				connection = self._older_calendar(generation)
+				edit, _, _ = self._create(edit=True)
+				draft, _, _ = self._create()
+				for key in (edit, draft):
+					self.assertEqual(self._row(key).connection_digest, connection)
+					self._resolve(key)
+				self.assertEqual(self.cal.reload().sync_generation, generation)
+
+	def test_older_calendar_original_and_reused_number_with_imports(self):
+		self._older_calendar(None)
+		original, name, _ = self._create(commit=True)
+		self._resolve(original, "original", name)
+		edit, _, first = self._create(edit=True)
+		draft, reused, second = self._create()
+		self.assertEqual(self._import(first), reused)
+		mirror = self._import(second)
+		self._resolve(edit, "imported", reused)
+		self._resolve(draft, "imported", mirror)
+
+	def test_same_account_refresh_preserves_older_receipt(self):
+		from frappe.utils.password import set_encrypted_password
+
+		connection = self._older_calendar(None)
+		key, _, _ = self._create()
+		set_encrypted_password(CALENDAR, self.cal.name, "synthetic", "refresh_token")
+		with sync.graph.calendar_transaction(self.cal.name), patch.object(
+			sync.graph, "refresh_tokens",
+			return_value={"access_token": "renewed", "id_token_claims": {"oid": self.provider.account}},
+		):
+			self.assertEqual(sync.graph._refresh_access_token(self.cal.name), "renewed")
+		self.assertEqual(sync.binding.identity(self.cal.reload()), connection)
+		frappe.db.delete("__Auth", {"doctype": CALENDAR, "name": self.cal.name})
+		frappe.db.commit()
+		self._resolve(key)
+
+	def test_older_calendar_account_switch_and_return_invalidates_receipt(self):
+		from frappe_microsoft365.frappe_microsoft_365.doctype.microsoft_calendar import microsoft_calendar
+
+		connection = self._older_calendar("")
+		key, name, _ = self._create(edit=True)
+		for account in ("replacement", self.provider.account):
+			self.cal.db_set("microsoft_account_id", account)
+			microsoft_calendar._unlink_events_of_previous_account(self.cal.name)
+			frappe.db.commit()
+			self.assertNotEqual(sync.binding.identity(self.cal.reload()), connection)
+			self._held(key)
+			self.assertFalse(sync.create_event_in_graph(name, self.cal.name, self.cal.user, connection))
+		self.assertEqual(len(self.provider.operations()), 1)
+
+	def test_older_calendar_replaced_owner_or_missing_evidence(self):
+		self._older_calendar(None)
+		key, _, _ = self._create()
+		for field, value in (("user", "Guest"), ("microsoft_account_id", ""), ("ms_calendar_id", "")):
+			with self.subTest(field=field):
+				frappe.db.set_value(CALENDAR, self.cal.name, field, value)
+				self._held(key)
+		frappe.db.set_value(INTENT, key, "creation_proof", None)
+		self._held(key)
+		frappe.db.delete(CALENDAR, self.cal.name)
+		replacement = frappe.get_doc(
+			doctype=CALENDAR, account_name=self.cal.name, user=self.cal.user, authorized=1, enabled=1,
+			push_to_microsoft_calendar=1,
+		).insert()
+		replacement.db_set(dict(microsoft_account_id=self.provider.account, ms_calendar_id=self.provider.calendar,
+			sync_generation=None))
+		self.assertNotEqual(replacement.creation, self.cal.creation)
+		self._held(key)
+		self.assertEqual(len(self.provider.operations()), 1)
+
+	def test_missing_generation_column_blocks_review_and_new_drafts(self):
+		self._older_calendar(None)
+		key, _, _ = self._create()
+		# Shadow the table only on this connection. Metadata still describes
+		# the generation field, but the row cannot prove it exists.
+		with _request():
+			columns = ", ".join(
+				f"`{field}`" for field in frappe.db.get_table_columns(CALENDAR) if field != "sync_generation"
+			)
+			frappe.db.sql(
+				f"CREATE TEMPORARY TABLE `tabMicrosoft Calendar` AS "
+				f"SELECT {columns} FROM `tabMicrosoft Calendar` WHERE name=%s", self.cal.name,
+			)
+			frappe.db.commit()
+			calendar = frappe.get_doc(CALENDAR, self.cal.name)
+			self.assertTrue(calendar.meta.has_field("sync_generation"))
+			self.assertFalse(sync.binding.has_generation(calendar))
+			self._held(key)
+			with self.assertRaises(frappe.PermissionError):
+				sync.prepare_teams_draft("new-event-missingcolumn", self.cal.name)
+		self.assertEqual(len(self.provider.operations()), 1)
+
+	def test_unverifiable_generation_cannot_issue_or_recover_an_invitation(self):
+		key, _, _ = self._create()
+		for value in (None, "", " "):
+			with self.subTest(generation=value):
+				frappe.db.set_value(CALENDAR, self.cal.name, "sync_generation", value)
+				self._held(key)
+		frappe.db.set_value(CALENDAR, self.cal.name, "sync_generation", " ")
+		with self.assertRaises(frappe.PermissionError):
+			sync.prepare_teams_draft("new-event-whitespace", self.cal.name)
+		self.assertEqual(len(self.provider.operations()), 1)
+
+	def test_review_does_not_lock_an_unrelated_reservation(self):
+		if frappe.db.db_type != "mariadb":
+			self.skipTest("MariaDB locking reads")
+		first, _, _ = self._create(edit=True)
+		second, _, _ = self._create()
+		recovery.review(first)
+		try:
+			with _request():
+				frappe.db.sql("SET SESSION innodb_lock_wait_timeout=1")
+				self.assertEqual(frappe.db.get_value(INTENT, second, "name", for_update=True), second)
+		finally:
+			frappe.db.rollback()
 
 	def test_before_commit_insert_missing_event_and_stale_draft(self):
 		key, name, _ = self._create()
@@ -459,14 +596,14 @@ class TestTeamsReconciliation(BaseTestCase):
 	def test_competing_provider_or_transaction_claim(self):
 		key, _, remote = self._create()
 		other = sync.binding.digest("other", key)
-		for identity in ("transaction", "appointment"):
-			with self.subTest(identity=identity):
+		for identity, owner in product(("transaction", "appointment"), (self.owner, "other@example.test")):
+			with self.subTest(identity=identity, owner=owner):
 				frappe.db.sql(
 					"""INSERT INTO `tabMicrosoft Creation Intent`
 						(name, transaction_id, returned_id, linked, owner, event_name, connection_digest, approval_digest)
-					VALUES (%s, %s, %s, 1, 'Administrator', 'EV00000', 'connection', 'approval')""",
+					VALUES (%s, %s, %s, 1, %s, 'EV00000', 'connection', 'approval')""",
 					(other, remote["transactionId"] if identity == "transaction" else str(uuid.uuid4()),
-					 remote["id"] if identity == "appointment" else "other-id"),
+					 remote["id"] if identity == "appointment" else "other-id", owner),
 				)
 				self._held(key)
 
@@ -546,7 +683,14 @@ class TestTeamsReconciliation(BaseTestCase):
 		self.assertEqual(self._row(key), snapshot)
 		self.assertEqual(self._resolve(key).returned_id, first.returned_id)
 
+	def test_older_calendar_redelivery_after_restart(self):
+		self._older_calendar("")
+		self._restart_after_retry()
+
 	def test_owner_retry_catchup_and_worker_redelivery_after_restart(self):
+		self._restart_after_retry()
+
+	def _restart_after_retry(self):
 		key, name, _ = self._create(edit=True)
 		resolved = self._resolve(key)
 		event = frappe.get_doc("Event", name)
@@ -560,6 +704,129 @@ class TestTeamsReconciliation(BaseTestCase):
 			self.cal.name, name, key, str(self.provider.path),
 		], check=True, timeout=90)
 		self.assertEqual(self._row(key), resolved)
+
+
+class TestConcurrentReconciliation(_ReconciliationCase):
+	"""Exercise the HTTP authentication, transaction and response boundaries on separate connections."""
+
+	def setUp(self):
+		from frappe import app
+		from frappe.utils.password import update_password
+		from werkzeug.test import Client
+
+		if frappe.db.db_type != "mariadb":
+			self.skipTest("MariaDB locking reads")
+		self.owner = "review-" + uuid.uuid4().hex + "@example.test"
+		password = uuid.uuid4().hex
+		frappe.get_doc(
+			doctype="User", first_name="Reviewer", email=self.owner, send_welcome_email=0,
+			roles=[{"role": "System Manager"}],
+		).insert()
+		self.addCleanup(self._remove_owner)
+		update_password(self.owner, password)
+		super().setUp()
+		self.enterContext(patch.object(app, "_site", frappe.local.site))
+		self.enterContext(patch.object(app, "_sites_path", frappe.local.sites_path))
+		self.pool = self.enterContext(ThreadPoolExecutor(max_workers=2))
+		self.clients = [Client(app.application), Client(app.application)]
+		for client in self.clients:
+			response = self.pool.submit(
+				client.post, "/api/method/login", data={"usr": self.owner, "pwd": password}, buffered=True,
+			).result(timeout=30)
+			self.assertEqual(response.status_code, 200)
+		self.assertNotEqual(*(client.get_cookie("sid").value for client in self.clients))
+		frappe.set_user(self.owner)
+
+	def _remove_owner(self):
+		frappe.set_user("Administrator")
+		frappe.delete_doc("User", self.owner)
+		frappe.db.commit()
+
+	def _pair(self, methods, same, *, snapshot=False):
+		from frappe.database.database import Database
+
+		first, _, _ = self._create(edit=True)
+		second = first if same else self._create()[0]
+		keys = (first, second)
+		revisions = {key: self._review(key) for key in set(keys)}
+		saved = self._saved()
+		initial = {key: self._row(key) for key in keys}
+		start = len(self.provider.operations())
+		inside = Event()
+		competing = Event()
+		connections = []
+		verify = recovery._verify_remote
+		get_value = Database.get_value
+
+		# The first request owns the calendar. Release it when the second
+		# *requests* the User lock, never wait for that lock to be granted.
+		def observe(db, doctype, *args, **kwargs):
+			if doctype == "User" and kwargs.get("for_update"):
+				connections.append(db.sql("select connection_id()")[0][0])
+				if inside.is_set():
+					if snapshot:
+						# Reproduce a request that already observed the open row
+						# before the other session's confirmation committed.
+						self.assertIsNone(db.get_value(INTENT, second, "resolution"))
+					competing.set()
+			return get_value(db, doctype, *args, **kwargs)
+
+		def coordinated(*args):
+			inside.set()
+			self.assertTrue(competing.wait(10))
+			return verify(*args)
+
+		def request(index, method=None):
+			key = keys[index]
+			method = method or methods[index]
+			data = {"reference": key}
+			if method == "confirm":
+				data["revision"] = revisions[key]
+			return self.clients[index].post(
+				"/api/method/frappe_microsoft365.teams_reconciliation." + method,
+				data=data, buffered=True,
+			)
+
+		with patch.object(Database, "get_value", observe), patch.object(recovery, "_verify_remote", coordinated):
+			a = self.pool.submit(request, 0)
+			self.assertTrue(inside.wait(10))
+			b = self.pool.submit(request, 1)
+			responses = [future.result(timeout=30) for future in (a, b)]
+		self.assertEqual(len(set(connections)), 2)
+		if responses[1].status_code == 409:
+			self.assertTrue(same and methods[0] == "confirm")
+			self.assertEqual(responses[1].json["exc_type"], "TeamsReviewConflict")
+			responses[1] = self.pool.submit(request, 1, "review").result(timeout=30)
+		self.assertEqual([r.status_code for r in responses], [200, 200])
+		reads = 3 if same and methods[0] == "confirm" else 6
+		self.assertEqual([op[0] for op in self.provider.operations()[start:]], ["GET"] * reads)
+		confirmed = {key for key, method in zip(keys, methods, strict=True) if method == "confirm"}
+		for index, (key, method, response) in enumerate(zip(keys, methods, responses, strict=True)):
+			result = response.json["message"]
+			self.assertEqual(result["reference"], key)
+			self.assertEqual(result["outcome"], "remote")
+			row = self._row(key)
+			if method == "confirm" or (index == 1 and same and methods[0] == "confirm"):
+				decision = json.loads(row.resolution)
+				signature = decision.pop("signature")
+				self.assertEqual(signature, recovery._seal("teams-outcome", key, row.creation_proof, decision))
+				self.assertEqual(result, decision)
+				self.assertEqual(result["actor"], self.owner)
+			else:
+				self.assertFalse(result["resolved"])
+				self.assertEqual(result["revision"], revisions[key])
+			if key not in confirmed:
+				self.assertEqual(row, initial[key])
+		self.assertEqual(self._saved(), saved)
+
+	def test_same_owner_sessions(self):
+		for methods in product(("review", "confirm"), repeat=2):
+			for same in (False, True):
+				with self.subTest(methods=methods, same=same):
+					self._pair(methods, same)
+
+	def test_simultaneous_confirmation_with_earlier_snapshot(self):
+		self._pair(("confirm", "confirm"), True, snapshot=True)
 
 
 def _restart(site, sites_path, calendar, name, key, ledger):
