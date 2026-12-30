@@ -1020,7 +1020,7 @@ def _release(resp):
 
 def graph_request(
 	method, path, auth, json=None, params=None, headers=None, raw=False, stream=False,
-	data=None, timeout=30, _retried=False, _attempt=0,
+	data=None, timeout=30, _retried=False, _attempt=0, *, single_attempt=False,
 ):
 	"""Authenticated Graph v1.0 call. Refreshes the token once on 401 and retries.
 
@@ -1056,13 +1056,16 @@ def graph_request(
 		kwargs["data"] = data
 	else:
 		kwargs["json"] = json
+	if single_attempt:
+		# A rollback cancellation must never follow a redirect or replay an ambiguous result.
+		kwargs["allow_redirects"] = False
 	require_enabled()
 	resp = _http_request(method, url, **kwargs)
 	# A body that was a stream has already been consumed, so that one can never be replayed.
 	# Only explicit refusals allow another creation request. Reuse the same
 	# transactionId after a 401 or 429. A 503 can follow provider acceptance.
 	creating = method.upper() == "POST" and urlsplit(url).path.endswith("/me/events")
-	replayable = not hasattr(data, "read") and (not creating or resp.status_code in (401, 429))
+	replayable = not single_attempt and not hasattr(data, "read") and (not creating or resp.status_code in (401, 429))
 
 	if resp.status_code == 401 and not _retried and replayable:
 		# Force refresh then retry once. Dropping the cached token is half of the force: without

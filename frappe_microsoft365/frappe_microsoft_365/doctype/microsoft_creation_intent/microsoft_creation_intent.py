@@ -159,6 +159,33 @@ def remember(event_name, transaction_id, ms_id, *, attempt=None):
 		db.commit()
 
 
+def compensate(event, connection, transaction_id, ms_id, cancel):
+	"""Hold the original open reservation through a single cancellation and retirement."""
+	key = event.get(ATTEMPT) or calendar_binding.digest(event.name)
+	approval = calendar_binding.digest(event.creation, event.custom_microsoft_pending_changes)
+	with closing(microsoft_graph.independent_db()) as db:
+		rows = db.sql(
+			"""select name, event_name, owner, connection_digest, approval_digest, transaction_id, returned_id, linked
+			from `tabMicrosoft Creation Intent` where name=%s for update""", key,
+		)
+		# Compare opaque identifiers exactly, independent of database collation.
+		if not rows or rows[0] != (key, event.name, event.owner, connection, approval, transaction_id, ms_id, 0):
+			return
+		# Even a deleted Event can have a completed reservation. A conflicting
+		# claim cannot be ruled out by inspecting today's Event links alone.
+		if db.sql(
+			"select name from `tabMicrosoft Creation Intent` where returned_id=%s and name!=%s limit 1",
+			(ms_id, key),
+		):
+			return
+		if cancel():
+			db.sql(
+				"delete from `tabMicrosoft Creation Intent` where name=%s and transaction_id=%s",
+				(key, transaction_id),
+			)
+			db.commit()
+
+
 def retire(event_name, transaction_id, *, linked_id=None, attempt=None):
 	"""After commit, a savepoint rollback may have removed the acknowledgement.
 

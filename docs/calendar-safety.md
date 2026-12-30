@@ -107,6 +107,35 @@ before marking the attempt linked. Completed draft rows remain as evidence
 against stale submissions, including after deletion. Budget one retained row
 per successfully dispatched draft with a reference. No automatic expiry or purge runs.
 
+### When a Teams save rolls back
+
+A person can add Teams to a saved local Event, including one saved after
+withdrawing an unused Teams request. If that edit fails, the original Event
+normally still exists. Its creation reference alone cannot tell whether the
+invitation was saved.
+
+After a full rollback, or after committing an outer transaction that rolled
+back the edit to a savepoint, the connector checks the original save again.
+For an initial insert the Event number must be unused. For an edit the
+original local revision must have returned, including its owner, creation and
+modification times, reference and Microsoft fields. A different revision or
+a surviving appointment claim stops cancellation.
+
+Cancellation requires a verified local acknowledgement of a new Teams
+creation, HTTP 201, the exact Graph transaction ID, appointment ID and join
+link. The open intent must still match the owner, Event, connection, approval
+and both IDs. Another intent reporting that appointment blocks cleanup.
+The original account, calendar generation, owner and dispatch settings are
+checked again. A surviving mirror on an equivalent or unidentified connection
+also protects the meeting.
+
+Only a confirmed HTTP 204 on that one cancellation releases the reservation.
+The owner can then reopen the original Event and request Teams again. There
+is no automatic replacement. If cancellation was refused, interrupted or
+uncertain, the returned ID and reservation remain available for review.
+Do not repeat the cancellation based on that ID alone. A lost response can
+mean that Microsoft already cancelled the meeting.
+
 ### Operator review
 
 | Evidence for this reference | Action |

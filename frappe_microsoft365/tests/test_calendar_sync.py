@@ -12,6 +12,7 @@ from frappe_microsoft365 import microsoft_calendar_sync as sync
 from frappe_microsoft365 import microsoft_graph as graph
 from frappe_microsoft365.microsoft_graph import MsGraphError, MsGraphResyncRequired
 from frappe_microsoft365.tests.base import BaseTestCase
+from frappe_microsoft365.tests.network import Response
 
 #: A bench where queued work actually runs.
 #:
@@ -638,7 +639,7 @@ class TestEventSaveOffRequest(SyncTestCase):
 			"onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/live"},
 		}
 
-		with patch.object(graph, "graph_request", return_value=created) as mocked, patch.object(
+		with patch.object(graph, "graph_request", return_value=Response(201, created)) as mocked, patch.object(
 			frappe, "enqueue"
 		) as enqueued:
 			event = self._local_event(custom_add_teams_meeting=1)

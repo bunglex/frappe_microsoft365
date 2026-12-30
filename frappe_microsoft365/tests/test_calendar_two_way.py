@@ -57,6 +57,8 @@ class FakeGraph:
 			if method == want_method and url.startswith(prefix):
 				if callable(answer):
 					answer = answer(url, body)
+				if isinstance(answer, MagicMock):
+					return answer
 				if isinstance(answer, int):
 					return _response(
 						answer,
@@ -512,10 +514,10 @@ class TestOneEventOneMeeting(GraphTestCase):
 	def _teams_fake(self):
 		return FakeGraph(
 			{
-				("POST", f"{GRAPH}/me/events"): {
-					"id": "AAMk-teams",
+				("POST", f"{GRAPH}/me/events"): lambda url, body: _response(201, {
+					"id": "AAMk-teams", "transactionId": body["transactionId"],
 					"onlineMeeting": {"joinUrl": "https://teams.microsoft.com/l/meetup-join/x"},
-				},
+				}),
 				("DELETE", f"{GRAPH}/me/events/AAMk-teams"): 204,
 			}
 		)

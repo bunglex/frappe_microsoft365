@@ -92,9 +92,12 @@ Worth knowing before you trust it with a real calendar:
   changing the sync or Teams tickbox in the same save. To opt out, keep the original calendar
   selected and untick sync. A new, unlinked Event can still select the owner's calendar.
 - **Ordinary creation waits for the save to commit.** A new Teams meeting can be created
-  during the save to return its link immediately. Only a verified new creation can be
-  compensated if that save fails. Updates use a conditional PATCH and never cancel or
-  recreate the original meeting. See [calendar safety and recovery](calendar-safety.md).
+  during the save to return its link immediately. If adding Teams to a local Event fails,
+  the connector checks that the original Event was restored before cancelling the new
+  invitation. After confirmed cancellation the owner can reopen the Event and try again.
+  If the outcome is uncertain, check the original mailbox with an administrator before
+  retrying. Updates to existing appointments use a conditional PATCH and never cancel or
+  recreate the original meeting. See [calendar safety and recovery](calendar-safety.md#when-a-teams-save-rolls-back).
 - **Concurrency and throttling.** Each calendar syncs under a file lock, so a slow run is never
   overlapped by the next cron. A `429` is retried once after a short `Retry-After`; longer
   backoffs are left to the next scheduled run. A `410` (expired delta token) restarts a full

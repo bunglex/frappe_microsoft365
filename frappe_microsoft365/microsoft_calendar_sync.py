@@ -46,7 +46,7 @@ What waits for Graph, and what does not
 Saving an Event that asks for a new Teams meeting calls Graph inside the save: the join link
 Graph hands back is written onto the very document the browser is waiting for, and a link that
 turns up "in a minute" is not one anybody can paste into the invitation they are writing. If
-that save rolls back, the meeting is deleted again. Every other Graph call a save triggers —
+that save rolls back, only a verified new meeting is eligible for cancellation. Every other Graph call a save triggers —
 creating an ordinary event, patching one that exists, deleting one — is queued to run once the
 save has committed, because nothing on screen depends on the answer, a throttled Graph can
 otherwise hold a save open for ten seconds, and a save that rolls back must leave nothing in
@@ -2387,13 +2387,17 @@ def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=Non
 		try:
 			attempt = event.get(intent.ATTEMPT) or None
 			transaction_id = intent.reserve(event, connection)
-			created = graph.graph_request(
+			response = graph.graph_request(
 				"POST", "/me/events", calendar_name, json={**body, "transactionId": transaction_id},
+				raw=live_doc is not None,
 			)
+			created = response.json() if live_doc is not None else response
 			ms_id = created.get("id") if isinstance(created, dict) else None
 			if not isinstance(ms_id, str) or not ms_id.strip():
 				raise MsGraphError(_("Microsoft creation could not be confirmed."))
 			intent.remember(event.name, transaction_id, ms_id, attempt=attempt)
+			if live_doc is not None and response.status_code != 201:
+				raise MsGraphError(_("Microsoft creation could not be confirmed."))
 			if created.get("transactionId", transaction_id) != transaction_id:
 				raise MsGraphError(_("Microsoft returned an unexpected creation attempt."))
 			if not _store_graph_response(
@@ -2404,8 +2408,13 @@ def _create_in_graph(calendar_name, event_name, live_doc=None, *, connection=Non
 			frappe.db.after_commit.add(
 				lambda: intent.retire(event_name, transaction_id, linked_id=ms_id, attempt=attempt)
 			)
-			if live_doc is not None:
-				_undo_if_rolled_back(calendar_name, ms_id, event_name, event.owner, connection, transaction_id, attempt)
+			if (
+				live_doc is not None and created.get("transactionId") == transaction_id
+				and created.get("isOrganizer") is not False and created.get("isOnlineMeeting") is not False
+				and isinstance(live_doc.get("custom_teams_join_url"), str) and live_doc.custom_teams_join_url.strip()
+				and ms_id == ms_id.strip() and ms_id not in (".", "..")
+			):
+				_undo_if_rolled_back(live_doc, event, connection, transaction_id, ms_id)
 		except graph.MsGraphDisabled:
 			# No request was sent or the only response was an explicit refusal.
 			intent.retire(event_name, transaction_id, attempt=attempt)
@@ -3445,18 +3454,53 @@ def _wants_new_teams_meeting(doc):
 	return bool(getattr(doc, "custom_add_teams_meeting", 0)) and not getattr(doc, "custom_teams_join_url", None)
 
 
-def _undo_if_rolled_back(calendar_name, ms_id, event_name, owner, connection, transaction_id, attempt):
-	"""Compensate only a new Teams POST whose original binding did not survive."""
-	if not ms_id:
-		return
+def _undo_if_rolled_back(live_doc, event, connection, transaction_id, ms_id):
+	"""Only an absent insert or the exact pre-edit local revision proves rollback."""
+	before = live_doc.get_doc_before_save()
+	if live_doc.flags.in_insert:
+		if before or not event.get(intent.ATTEMPT):
+			return
+		original = None
+	else:
+		# Frappe read this revision FOR UPDATE before applying the owner's edit.
+		# A Desk reference identifies the draft even on a prior local-only save.
+		if (
+			not before or not before.creation or not before.modified or before.name != event.name
+			or before.owner != event.owner or before.creation != event.creation
+			or before.get(intent.ATTEMPT) != event.get(intent.ATTEMPT)
+			or before.get("custom_sync_with_microsoft_calendar")
+			or any(before.get(field) for field in (
+				"custom_microsoft_event_id", "custom_pulled_from_microsoft", "custom_microsoft_sync_state",
+				"custom_microsoft_pending_changes", "custom_teams_join_url", "custom_microsoft_orphaned",
+			))
+		):
+			return
+		fields = [
+			"name", "owner", "creation", "modified", "custom_microsoft_calendar",
+			"custom_sync_with_microsoft_calendar", "custom_add_teams_meeting",
+		]
+		fields.extend(field for field in EVENT_SERVER_MANAGED_FIELDS if before.meta.has_field(field))
+		original = {field: before.get(field) for field in fields}
+
+	def cancel():
+		return delete_event_in_graph(
+			event.custom_microsoft_calendar, ms_id, event.owner, connection, event.name, rollback_cleanup=True,
+		)
+
+	checked = False
 
 	def undo_unless_kept():
-		# A savepoint rollback leaves commit callbacks in place. A full rollback
-		# may also have rolled back the connection itself, so verify both cases.
-		if attempt and frappe.db.get_value("Event", event_name, "name", for_update=True):
+		# Savepoint rollback leaves commit callbacks in place. Never retry an
+		# ambiguous cancellation, even if the same callback is delivered twice.
+		nonlocal checked
+		if checked:
 			return
-		if delete_event_in_graph(calendar_name, ms_id, owner, connection, event_name, rollback_cleanup=True):
-			intent.retire(event_name, transaction_id, attempt=attempt)
+		checked = True
+		current = frappe.db.get_value(
+			"Event", event.name, list(original) if original else ["name"], as_dict=True, for_update=True,
+		)
+		if current == original:
+			intent.compensate(event, connection, transaction_id, ms_id, cancel)
 
 	frappe.db.after_rollback.add(undo_unless_kept)
 	frappe.db.after_commit.add(undo_unless_kept)
@@ -3536,7 +3580,13 @@ def delete_event_in_graph(
 	if not rollback_cleanup and frappe.db.get_value("Event", event_name, "name", for_update=True):
 		return False
 	with graph.calendar_transaction(cal.name):
-		graph.graph_request("DELETE", f"/me/events/{quote(ms_event_id, safe='')}", cal.name)
+		path = f"/me/events/{quote(ms_event_id, safe='')}"
+		if rollback_cleanup:
+			result = graph.graph_request("DELETE", path, cal.name, raw=True, single_attempt=True)
+			if result.status_code != 204:
+				raise MsGraphError(_("Cancellation unconfirmed. Check the original Microsoft mailbox."))
+		else:
+			graph.graph_request("DELETE", path, cal.name)
 	return True
 
 
