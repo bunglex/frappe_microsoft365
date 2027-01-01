@@ -3,19 +3,21 @@
 Graph exposes the three replies as POST actions on the event itself —
 ``/me/events/{id}/accept``, ``/decline`` and ``/tentativelyAccept``. Each needs only the
 delegated ``Calendars.ReadWrite`` permission the calendar sync already holds, so replying
-adds no new Azure consent and works on any calendar that is already authorized.
+adds no new Azure consent. Replies require the original owner's writable connection.
 
 Each action takes an optional ``{"comment": str, "sendResponse": bool}`` body and answers
 ``202 Accepted`` with no content; ``graph_request`` turns an empty body into ``{}``, so
 there is nothing to parse and success is simply "it did not raise".
 """
 
+from urllib.parse import quote
+
 import frappe
 from frappe import _
 from frappe.utils import cint
 
-from frappe_microsoft365 import microsoft_graph as graph
-from frappe_microsoft365.microsoft_calendar_sync import _check_owner
+from frappe_microsoft365 import calendar_binding, microsoft_graph as graph
+from frappe_microsoft365.microsoft_calendar_sync import _check_owner, _existing_event_map
 
 #: response name -> (Graph action segment, the responseStatus value Microsoft is left with).
 #: The segment casing is Microsoft's, not ours: /tentativelyAccept is camelCase while
@@ -45,14 +47,15 @@ def respond_to_event(event: str, response: str, comment: str | None = None, send
 		frappe.throw(_("Unknown response {0}. Use accept, decline or tentative.").format(response or ""))
 	segment, resulting_status = action
 
-	doc = frappe.get_doc("Event", event)
-	# Whoever may read the Event may reply to it; Frappe's own Event rules already scope
-	# that to the owner, shared users and listed participants.
+	doc = frappe.get_doc("Event", event, for_update=True)
 	doc.check_permission("read")
 
 	ms_id = doc.get("custom_microsoft_event_id")
 	calendar_name = doc.get("custom_microsoft_calendar")
-	if not ms_id or not calendar_name:
+	if (
+		not ms_id or not calendar_name or not doc.custom_sync_with_microsoft_calendar
+		or not doc.custom_pulled_from_microsoft or doc.get("custom_microsoft_orphaned")
+	):
 		frappe.throw(_("This event is not synced with a Microsoft calendar."))
 
 	# Graph rejects a reply from the organizer of an event ("ErrorInvalidRequest"), which
@@ -60,21 +63,27 @@ def respond_to_event(event: str, response: str, comment: str | None = None, send
 	if doc.get("custom_microsoft_my_response") == "organizer":
 		frappe.throw(_("You organized this event, so there is nothing to reply to."))
 
-	calendar = frappe.get_doc("Microsoft Calendar", calendar_name)
+	calendar = frappe.get_doc("Microsoft Calendar", calendar_name, for_update=True)
 	# Replying writes into someone's real mailbox and can email the organizer in their
 	# name, so the calendar-owner rule the rest of the app uses applies here too.
 	_check_owner(calendar)
-	if not calendar.enabled or not calendar.authorized:
-		frappe.throw(_("The Microsoft Calendar for this event is disabled or not authorized."))
+	if doc.owner != frappe.session.user or calendar.user != doc.owner:
+		frappe.throw(_("Only the appointment owner can reply from this calendar."), frappe.PermissionError)
+	calendar_binding.check_event(doc, calendar)
+	if not calendar_binding.locked_calendar(calendar_name, calendar_binding.identity(calendar), push=True):
+		frappe.throw(_("Check the Microsoft Calendar is authorised and enabled for push."))
+	if _existing_event_map(calendar, [ms_id]).get(ms_id) != doc.name:
+		frappe.throw(_("Cannot verify the original invitation. Review the appointment link."))
 
 	body = {"sendResponse": bool(cint(send_response))}
 	if comment:
 		body["comment"] = comment
 
-	graph.graph_request("POST", f"/me/events/{ms_id}/{segment}", calendar_name, json=body)
+	with graph.calendar_transaction(calendar_name):
+		graph.graph_request("POST", f"/me/events/{quote(ms_id, safe='')}/{segment}", calendar_name, json=body)
 
 	# Reflect the reply locally straight away. The next delta pull carries the same value
-	# back from Graph, but that is up to fifteen minutes off and the user just clicked the
+	# back from Graph, but that is normally up to five minutes off and the user just clicked the
 	# button. update_modified=False keeps the sync's dirty-check honest: bumping `modified`
 	# is what makes the push step re-patch an event forever.
 	frappe.db.set_value(

@@ -1083,7 +1083,7 @@ def check_background_jobs(state):
 		# everything and starts nothing.
 		background.NO_WORKER: _("{0} Jobs are accepted and then sit in the queue forever.").format(detail),
 		background.JOBS_STALE: _(
-			"{0} They are registered to run every 15 minutes, so this is the evidence that survives "
+			"{0} Calendar sync runs every 5 minutes and meeting artifacts every 15 minutes. Check the last run "
 			"when every other check looks fine."
 		).format(detail),
 	}

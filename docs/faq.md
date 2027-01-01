@@ -9,7 +9,7 @@ is no. Depth lives in the [README](../README.md), [`azure-setup.md`](azure-setup
 ## Does ERPNext sync with Outlook calendar?
 
 With this app, yes, in both directions. Microsoft events become Frappe `Event` records and back
-again: a delta pull runs every 15 minutes, and a push sends Frappe events to Outlook when they
+again: a delta pull runs every 5 minutes, and a push sends Frappe events to Outlook when they
 are saved. Push is off by default on every connection; pull is the safe direction. See
 [How the sync behaves](../README.md#how-outlook-calendar-sync-behaves).
 
@@ -227,11 +227,16 @@ against what is requested now and names the connections that need it.
 
 ## How quickly does a change sync?
 
-Pull runs every 15 minutes on a delta query, so that is the worst-case lag for something changed
-in Outlook. In the other direction, creating an event calls Graph inside the save — the join
-link has to be on the document the browser is waiting for — while edits and deletions are queued
-and run moments later. There are no Graph change webhooks here, and the README explains why
-under [Transcripts and recordings](../README.md#teams-meeting-transcripts-and-recordings).
+The scheduler checks for Outlook changes every 5 minutes and meeting artifacts every 15 minutes. Backlogs, throttling and changes
+held for review can take longer. Ordinary Event writes run after commit. Creating a new Teams
+meeting can run during the save to return its join link. Before sending, the connector checks
+that the authorised mailbox, owner, appointment and sync choices still match.
+
+## Can I switch a linked Event to a different Microsoft Calendar?
+
+No. Keep the original calendar selected. To stop syncing, untick **Sync with Microsoft Calendar**
+and save. This keeps the Outlook meeting and its links. If a previous move or update is uncertain,
+compare both records with the owner before taking any action. See [calendar safety and recovery](calendar-safety.md).
 
 ## Does it sync every calendar in my mailbox?
 

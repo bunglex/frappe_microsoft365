@@ -12,6 +12,7 @@
   "column_break_1",
   "microsoft_user_email",
   "microsoft_account_id",
+  "sync_generation",
   "authorized",
   "authorization_error",
   "auth_section",
@@ -91,6 +92,15 @@
    "label": "Microsoft Account ID",
    "read_only": 1,
    "description": "The Microsoft account (object id) this connection signed in as. Signing in as a different account starts the sync afresh."
+  },
+  {
+   "fieldname": "sync_generation",
+   "fieldtype": "Data",
+   "label": "Calendar Connection Version",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "print_hide": 1
   },
   {
    "fieldname": "authorized",
@@ -346,7 +356,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-11-21 14:00:00",
+ "modified": "2026-12-30 01:54:30",
  "module": "Frappe Microsoft 365",
  "name": "Microsoft Calendar",
  "naming_rule": "By fieldname",

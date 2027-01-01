@@ -29,11 +29,17 @@ class RsvpTestCase(BaseTestCase):
 				"enabled": 1,
 				"authorized": 1,
 				"pull_from_microsoft_calendar": 1,
-				"push_to_microsoft_calendar": 0,
+				"push_to_microsoft_calendar": 1,
 			}
 		).insert(ignore_permissions=True)
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, {"microsoft_account_id": "mock-oid", "ms_calendar_id": "default"})
+		self.calendar.reload()
 		# An invitation as the pull leaves it: mirrored from Outlook, not yet answered.
-		self.event = frappe.get_doc(
+		with patch.dict(frappe.flags, in_microsoft_sync=True):
+			self.event = self._invitation()
+
+	def _invitation(self):
+		return frappe.get_doc(
 			{
 				"doctype": "Event",
 				"subject": "Quarterly review",
@@ -43,6 +49,9 @@ class RsvpTestCase(BaseTestCase):
 				"custom_sync_with_microsoft_calendar": 1,
 				"custom_microsoft_calendar": CALENDAR,
 				"custom_microsoft_event_id": MS_ID,
+				"custom_microsoft_sync_state": frappe.as_json({
+					"_binding": rsvp.calendar_binding.stamp(self.calendar, MS_ID, True),
+				}),
 				"custom_pulled_from_microsoft": 1,
 				"custom_microsoft_organizer": "dana@example.com",
 				"custom_microsoft_my_response": "notResponded",
@@ -155,10 +164,24 @@ class TestRespondToEventGuards(RsvpTestCase):
 
 		self._refused()
 
+	def test_pull_only_and_withdrawn_events_are_refused(self):
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, "push_to_microsoft_calendar", 0)
+		self._refused()
+		frappe.db.set_value("Microsoft Calendar", CALENDAR, "push_to_microsoft_calendar", 1)
+		frappe.db.set_value("Event", self.event.name, "custom_sync_with_microsoft_calendar", 0)
+		self._refused()
+
 	def test_an_unauthorized_calendar_is_refused(self):
 		frappe.db.set_value("Microsoft Calendar", CALENDAR, "authorized", 0)
 
 		self._refused()
+
+	def test_ambiguous_invitation_is_refused_before_reply(self):
+		with patch.dict(frappe.flags, in_microsoft_sync=True):
+			duplicate = self._invitation()
+		self._refused()
+		self.assertEqual(duplicate.reload().custom_microsoft_my_response, "notResponded")
+		self.assertEqual(self.event.reload().custom_microsoft_my_response, "notResponded")
 
 	def test_a_disabled_calendar_is_refused(self):
 		frappe.db.set_value("Microsoft Calendar", CALENDAR, "enabled", 0)

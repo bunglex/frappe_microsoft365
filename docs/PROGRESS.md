@@ -38,7 +38,7 @@ green test run:
   `#39099` (app-only Email Account validation) and `#23079` (IMAP and SMTP needing different
   identities for a shared mailbox).
 - **No Desk workspace**; doctypes are reached through search.
-- **Polling, not push.** Sync runs on a 15-minute cron. Graph change notifications would make
+- **Polling.** Calendar sync runs every 5 minutes and meeting artifact checks every 15 minutes. Graph change notifications would make
   it near-instant and are the obvious next infrastructure step.
 
 ## Verification a change is expected to pass

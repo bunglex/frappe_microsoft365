@@ -14,7 +14,7 @@ import frappe
 from frappe.utils import add_to_date, now_datetime
 from frappe.utils.password import get_decrypted_password
 
-from frappe_microsoft365 import doctor
+from frappe_microsoft365 import calendar_binding, doctor
 from frappe_microsoft365 import microsoft_calendar_sync as sync
 from frappe_microsoft365 import microsoft_graph as graph
 from frappe_microsoft365.frappe_microsoft_365.doctype.microsoft_calendar import microsoft_calendar as mc
@@ -242,6 +242,7 @@ class TestDeadGrant(ConnectionTestCase):
 
 	def test_the_scheduler_and_the_sync_leave_a_dead_connection_alone(self):
 		cal = self._calendar(expired=True)
+		frappe.db.set_value("Microsoft Calendar", cal, {"microsoft_account_id": "expired-account", "ms_calendar_id": "default"})
 		with (
 			self._msal(refresh_result=DEAD_GRANT) as msal,
 			patch.object(graph, "_http_request") as http,
@@ -410,7 +411,8 @@ class TestPushStopsWhenThrottled(ConnectionTestCase):
 			patch.object(sync.background, "health", return_value=HEALTHY_QUEUE),
 			patch.object(frappe, "enqueue"),
 		):
-			frappe.flags.in_microsoft_sync = True
+			frappe.db.set_value("Microsoft Calendar", cal, {"microsoft_account_id": "mock-oid", "ms_calendar_id": "default"})
+			frappe.set_user(self.user)
 			try:
 				for i in range(3):
 					frappe.get_doc(
@@ -425,10 +427,7 @@ class TestPushStopsWhenThrottled(ConnectionTestCase):
 						}
 					).insert(ignore_permissions=True)
 			finally:
-				frappe.flags.in_microsoft_sync = False
-			frappe.db.sql(
-				"update `tabEvent` set owner=%s where custom_microsoft_calendar=%s", (self.user, cal)
-			)
+				frappe.set_user("Administrator")
 			doc = frappe.get_doc("Microsoft Calendar", cal)
 			with (
 				patch.object(
@@ -454,7 +453,7 @@ CURRENT_SCOPES = ("User.Read", "Calendars.ReadWrite", "OnlineMeetings.ReadWrite"
 class TestSignInRecords(ConnectionTestCase):
 	OLD_DELTA = "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=OLD"
 
-	def _sign_in(self, cal, claims, me, calendars=None):
+	def _sign_in(self, cal, claims, me, calendars=None, *, expect_error=False):
 		"""Run the real callback with Microsoft's answers faked at the network boundary."""
 		state = "state-" + frappe.generate_hash(length=8)
 		frappe.db.set_value(
@@ -485,7 +484,11 @@ class TestSignInRecords(ConnectionTestCase):
 			patch.object(frappe, "log_error"),
 		):
 			mc.callback(code="code", state=state)
-		failure_page.assert_not_called()
+		if expect_error:
+			failure_page.assert_called_once()
+			self.assertIn("verify the Microsoft account", failure_page.call_args.args[1])
+		else:
+			failure_page.assert_not_called()
 		return sent
 
 	def _connected(self, **values):
@@ -567,12 +570,17 @@ class TestSignInRecords(ConnectionTestCase):
 		# A Frappe-made Event no longer points into the old mailbox, and is no longer pushed.
 		self.assertEqual(
 			frappe.db.get_value(
-				"Event", local, ["custom_microsoft_event_id", "custom_sync_with_microsoft_calendar"]
+				"Event", local, ["custom_microsoft_calendar", "custom_microsoft_event_id", "custom_sync_with_microsoft_calendar"]
 			),
-			(None, 0),
+			(None, "old-local-1", 0),
 		)
-		# A pulled copy of an old-mailbox event is left as it was.
-		self.assertEqual(frappe.db.get_value("Event", pulled, "custom_microsoft_event_id"), "old-pulled-1")
+		# Keep the old-mailbox mirror as detached history with its original ID.
+		self.assertEqual(
+			frappe.db.get_value("Event", pulled, [
+				"custom_microsoft_calendar", "custom_microsoft_event_id", "custom_sync_with_microsoft_calendar",
+			]),
+			(None, "old-pulled-1", 0),
+		)
 		self.assertTrue(
 			frappe.db.exists(
 				"Comment",
@@ -584,8 +592,95 @@ class TestSignInRecords(ConnectionTestCase):
 			)
 		)
 
+	def test_switch_back_cannot_revive_a_delayed_owner_deletion(self):
+		cal = self._connected(microsoft_account_id="oid-old")
+		original = calendar_binding.identity(frappe.get_doc("Microsoft Calendar", cal))
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user(self.user)
+		for account, calendar_id in (("oid-new", "AAMk-NEW"), ("oid-old", "AAMk-OLD")):
+			with self.subTest(account=account):
+				self._sign_in(cal, {"oid": account}, {"id": account}, calendars=[
+					{"id": calendar_id, "name": "Calendar", "isDefaultCalendar": True},
+				])
+				doc = frappe.get_doc("Microsoft Calendar", cal)
+				self.assertEqual(doc.microsoft_account_id, account)
+				self.assertEqual(doc.ms_calendar_id, calendar_id)
+				self.assertNotEqual(calendar_binding.identity(doc), original)
+				with patch.object(graph, "_http_request") as http:
+					self.assertFalse(sync.delete_event_in_graph(cal, "appointment", self.user, original, "former"))
+					http.assert_not_called()
+
+	def test_unverified_sign_in_keeps_identity_tokens_and_existing_links_together(self):
+		cal = self._connected(microsoft_account_id="oid-old")
+		event = self._event(cal, "still-linked")
+		original = calendar_binding.identity(frappe.get_doc("Microsoft Calendar", cal))
+		rollback = frappe.db.rollback
+		for claims, me in (({}, {}), ({"oid": "one"}, {"id": "two"})):
+			with self.subTest(claims=bool(claims)):
+				frappe.db.savepoint("before_callback")
+				with patch.object(frappe.db, "rollback", side_effect=lambda: rollback(save_point="before_callback")):
+					requests = self._sign_in(cal, claims, me, expect_error=True)
+				self.assertEqual(requests.call_count, 1)
+				self.assertEqual(calendar_binding.identity(frappe.get_doc("Microsoft Calendar", cal)), original)
+				self.assertEqual(frappe.db.get_value("Event", event, "custom_microsoft_calendar"), cal)
+				self.assertEqual(frappe.db.get_value("Microsoft Calendar", cal, "delta_link"), self.OLD_DELTA)
+				self.assertEqual(get_decrypted_password("Microsoft Calendar", cal, "access_token"), "tok-stored")
+
+	def test_refresh_keeps_proof_and_does_not_release_calendar_transaction(self):
+		cal = self._connected(microsoft_account_id="oid-old", expired=True)
+		original = calendar_binding.identity(frappe.get_doc("Microsoft Calendar", cal))
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user(self.user)
+		refresh = {**FRESH_TOKENS, "id_token_claims": {"oid": "oid-old"}}
+		frappe.db.commit.reset_mock()
+		with (
+			self._msal(refresh_result=refresh) as msal,
+			patch.object(graph, "_http_request", return_value=_response(204)) as request,
+		):
+			self.assertTrue(sync.delete_event_in_graph(cal, "appointment", self.user, original, "former"))
+		self.assertEqual(msal.refresh_calls, 1)
+		self.assertEqual([c.args[0] for c in request.call_args_list], ["DELETE"])
+		frappe.db.commit.assert_not_called()
+		self.assertEqual(calendar_binding.identity(frappe.get_doc("Microsoft Calendar", cal)), original)
+
+	def test_incomplete_interactive_exchange_cannot_reuse_the_previous_refresh(self):
+		cal = self._connected(microsoft_account_id="oid-old")
+		frappe.db.set_value("Microsoft Calendar", cal, {
+			"oauth_state": "test-state", "oauth_state_expiry": add_to_date(now_datetime(), minutes=5),
+		})
+		rollback = frappe.db.rollback
+		frappe.db.savepoint("before_exchange")
+		with (
+			self._msal(code_result={"access_token": "synthetic", "id_token_claims": {"oid": "oid-new"}}),
+			patch.object(frappe.db, "rollback", side_effect=lambda: rollback(save_point="before_exchange")),
+			patch.object(graph, "_http_request") as request,
+			patch.object(frappe, "respond_as_web_page") as failure_page,
+		):
+			mc.callback(code="code", state="test-state")
+			failure_page.assert_called_once()
+			self.assertIn("did not complete", failure_page.call_args.args[1])
+			request.assert_not_called()
+		self.assertEqual(frappe.db.get_value("Microsoft Calendar", cal, "microsoft_account_id"), "oid-old")
+		self.assertEqual(get_decrypted_password("Microsoft Calendar", cal, "access_token"), "tok-stored")
+		self.assertEqual(get_decrypted_password("Microsoft Calendar", cal, "refresh_token"), "rt-stored")
+
+	def test_refresh_returning_another_account_cannot_authorise_a_request(self):
+		cal = self._connected(microsoft_account_id="oid-old", expired=True)
+		original = calendar_binding.identity(frappe.get_doc("Microsoft Calendar", cal))
+		self.addCleanup(frappe.set_user, "Administrator")
+		frappe.set_user(self.user)
+		with (
+			self._msal(refresh_result={**FRESH_TOKENS, "id_token_claims": {"oid": "wrong-account"}}),
+			patch.object(graph, "_http_request") as request,
+		):
+			with self.assertRaisesRegex(MsGraphError, "another Microsoft account"):
+				sync.delete_event_in_graph(cal, "appointment", self.user, original, "former")
+			request.assert_not_called()
+		self.assertEqual(get_decrypted_password("Microsoft Calendar", cal, "access_token"), "tok-stored")
+
 	def test_signing_in_again_as_the_same_account_keeps_the_sync_state(self):
 		cal = self._connected(microsoft_account_id="oid-old")
+		connection = calendar_binding.identity(frappe.get_doc("Microsoft Calendar", cal))
 		local = self._event(cal, "old-local-1")
 
 		self._sign_in(
@@ -597,6 +692,7 @@ class TestSignInRecords(ConnectionTestCase):
 		)
 		self.assertEqual(row.delta_link, self.OLD_DELTA)
 		self.assertEqual(row.ms_calendar_id, "AAMk-OLD")
+		self.assertEqual(calendar_binding.identity(frappe.get_doc("Microsoft Calendar", cal)), connection)
 		self.assertIsNotNone(row.last_sync)
 		self.assertEqual(frappe.db.get_value("Event", local, "custom_microsoft_event_id"), "old-local-1")
 

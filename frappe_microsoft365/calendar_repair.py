@@ -6,11 +6,13 @@ import frappe
 from frappe.utils.html_utils import sanitize_html
 
 from frappe_microsoft365 import microsoft_calendar_sync as sync
+from frappe_microsoft365 import calendar_binding as binding
+from frappe_microsoft365 import microsoft_graph as graph
 
 
 def _eligible(event, calendar):
 	return (
-		event and event.custom_microsoft_calendar == calendar.name
+		event and binding.matches(event, calendar)
 		and event.owner == calendar.user
 		and event.custom_pulled_from_microsoft and event.custom_sync_with_microsoft_calendar
 		and event.custom_microsoft_event_id and not event.custom_microsoft_orphaned
@@ -81,8 +83,9 @@ def repair(calendar_name, limit=25, after="", apply=0, repair_all_day=0):
 		frappe.throw("Use repair_all_day 0 or 1.")
 	include_timing = str(repair_all_day) == "1"
 	write = str(apply) == "1"
-	with sync._calendar_lock(calendar_name):
+	with sync._calendar_lock(calendar_name), graph.calendar_transaction(calendar_name):
 		calendar = frappe.get_doc("Microsoft Calendar", calendar_name)
+		binding.check_incoming(calendar)
 		if not (calendar.enabled and calendar.authorized and calendar.pull_from_microsoft_calendar):
 			frappe.throw("An enabled, authorized inbound calendar is required.")
 		filters = {"custom_microsoft_calendar": calendar.name, "custom_pulled_from_microsoft": 1}
@@ -93,7 +96,7 @@ def repair(calendar_name, limit=25, after="", apply=0, repair_all_day=0):
 		)
 		report = {"dry_run": not write, "records": [], "next_after": None}
 		prepared = []
-		# Finish network reads before taking row locks. A token refresh can commit.
+		# Finish network reads before locking the individual Events.
 		for index, row in enumerate(rows[:limit]):
 			item = {"event": row.name, "status": "protected"}
 			report["records"].append(item)
@@ -129,11 +132,13 @@ def repair(calendar_name, limit=25, after="", apply=0, repair_all_day=0):
 				report["next_after"] = rows[limit - 1].name
 
 		for row, changes, item in prepared:
+			binding.check_incoming(calendar)
 			current = frappe.db.get_value("Event", row.name, "*", as_dict=True, for_update=True)
 			if (
 				not _eligible(current, calendar)
 				or current.custom_microsoft_event_id != row.custom_microsoft_event_id
 				or current.custom_microsoft_series_master_id != row.custom_microsoft_series_master_id
+				or sync._existing_event_map(calendar, [row.custom_microsoft_event_id]).get(row.custom_microsoft_event_id) != row.name
 				or current.modified != row.modified
 				or any(current.get(field) != row.get(field) for field in changes)
 			):

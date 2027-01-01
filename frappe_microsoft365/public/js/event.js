@@ -62,6 +62,20 @@ frappe_microsoft365.rsvp = function (frm, response, label) {
 };
 
 frappe.ui.form.on("Event", {
+	async before_save(frm) {
+		const doc = frm.doc;
+		if (!frm.is_new() || !doc.custom_sync_with_microsoft_calendar || !doc.custom_add_teams_meeting) return;
+		// Keep the evidence on this draft through validation errors and lost replies.
+		// Never replace it when the owner edits the invitation or changes calendars.
+		if (doc.custom_microsoft_creation_attempt) return;
+		const { message } = await frappe.call({
+			method: "frappe_microsoft365.microsoft_calendar_sync.prepare_teams_draft",
+			args: { draft: doc.name, calendar_name: doc.custom_microsoft_calendar },
+		});
+		if (!message || frm.doc !== doc) frappe.throw(__("Could not verify the Teams draft. Check the original mailbox."));
+		doc.custom_microsoft_creation_attempt = message;
+	},
+
 	custom_sync_with_microsoft_calendar(frm) {
 		frappe_microsoft365.offer_a_connection(frm);
 	},

@@ -42,6 +42,11 @@ def setup():
 	from frappe_microsoft365 import capabilities
 
 	create_event_custom_fields()
+	if frappe.db.db_type == "mariadb":
+		# Keep competing Teams claim locks on the two matching ranges. The
+		# returned ID is text, so index a prefix and compare the full value.
+		frappe.db.add_index("Microsoft Creation Intent", ["returned_id(768)"])
+		frappe.db.add_index("Microsoft Creation Intent", ["transaction_id"])
 	ensure_event_id_collation()
 	ensure_event_location_capacity()
 	capabilities.ensure_enabled_capabilities()
@@ -154,10 +159,10 @@ def create_event_custom_fields(only_definitions=False):
 				# Sync is meaningless without knowing which connection to sync through, and
 				# without this the Event saves happily and then does nothing at all.
 				"mandatory_depends_on": "eval:doc.custom_sync_with_microsoft_calendar",
-				# Two scheduled jobs filter tabEvent by this column every 15 minutes — the push
+				# Two scheduled jobs filter tabEvent by this column — the push
 				# looking for events to send, the artifacts job for meetings whose files may
 				# have landed — and EXPLAIN reported `type: ALL` for both: a full scan of every
-				# Event on the site, twice a quarter hour, forever.
+				# Event on the site, on each poll, forever.
 				#
 				# This is the only narrow column either query has. Everything else they filter
 				# on is a checkbox or a small integer, and an index over two or three distinct
@@ -187,7 +192,7 @@ def create_event_custom_fields(only_definitions=False):
 				# Microsoft documents no maximum for `id`, so any fixed width is a judgement.
 				# Small Text would remove the ceiling but cannot be indexed, and this column is
 				# looked up once per pulled event: unindexed that is a full scan of tabEvent
-				# per event, 50 per delta batch, every 15 minutes. 768 is the widest a utf8mb4
+				# per event, 50 per delta batch, every 5 minutes. 768 is the widest a utf8mb4
 				# column can be and still carry an index (InnoDB's 3072-byte key limit), so it
 				# buys 5x headroom over observed ids without giving up the lookup.
 				"length": 768,
@@ -201,6 +206,17 @@ def create_event_custom_fields(only_definitions=False):
 				"read_only": 1,
 				"hidden": 1,
 				"no_copy": 1,
+			},
+			{
+				"fieldname": "custom_microsoft_creation_attempt",
+				"fieldtype": "Data",
+				"label": "Teams Creation Reference",
+				"insert_after": "custom_pulled_from_microsoft",
+				"hidden": 1,
+				"read_only": 1,
+				"no_copy": 1,
+				"print_hide": 1,
+				"unique": 1,
 			},
 			{
 				"fieldname": "custom_add_teams_meeting",

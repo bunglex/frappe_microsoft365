@@ -49,27 +49,29 @@ this app sets up today.
 
 Worth knowing before you trust it with a real calendar:
 
-- **Delta queries, not "modified since".** The pull runs `/me/calendarView/delta`, so recurring
-  series arrive as individual occurrences with stable ids (no duplicates on later runs) and
-  deletions arrive as `@removed` entries (no orphaned Frappe Events). The delta link is stored
-  on the Microsoft Calendar and is the sync watermark.
+- **Delta queries.** The pull runs `/me/calendarView/delta`. Recurrences arrive as individual
+  occurrences and removals can arrive as `@removed` entries. Each lookup uses the original
+  mailbox, calendar and exact event ID. Duplicate links, unverified records and unresolved
+  conflicts hold the checkpoint on that Microsoft Calendar for review.
 - **A failed pull never advances the watermark.** If Graph errors halfway, the next run repeats
   that window instead of skipping it. The reason is written to **Last Sync Error** on the form.
-- **Every page is read, over as many runs as it takes.** The pull follows `@odata.nextLink` for
-  up to 50 pages (about 2,500 events) per run. A larger first sync or backlog stores where it
+- **Every page is read, over as many runs as it takes.** With resume fields the main pull follows
+  up to four pages per run. A larger first sync or backlog stores where it
   stopped and the next run carries on from there; the delta link only moves once the last page
   has been read. If Microsoft stops handing out links that move forward, it says so in
   **Last Sync Error**.
-- **Events only go to their owner's calendar.** An Event is pushed, patched or deleted in
-  Microsoft only when its owner is the user of the Microsoft Calendar it links to. Linking an
-  Event to somebody else's connection is refused on save, for System Managers too.
-- **Origin decides who wins.** An Event that originated in Frappe keeps
+- **Only the owner can send.** The user saving connected details must own the Event and the
+  Microsoft Calendar. Public Event editors can still save local fields such as colour.
+  Administrators can manage connections and run scheduled work. This gives them no authority to
+  edit another owner's meeting or send a cancellation on the owner's behalf.
+- **Origin is preserved.** An Event that originated in Frappe keeps
   `custom_pulled_from_microsoft = 0` for life: the pull refreshes its subject, times and
   location from Outlook but never overwrites its description (Graph only returns a truncated
   plain-text preview) and never flips the flag, so later local edits keep syncing out.
-  Events that originated in Microsoft are mirrors and are fully overwritten. Unticking
-  **Sync with Microsoft Calendar** on either kind takes it out of the sync: the pull leaves it
-  alone from then on.
+  Imported meetings are mirrors. Supported organiser edits stay pending until confirmed.
+  Pending properties survive a pull, and removal with outstanding changes requires review.
+  Unticking **Sync with Microsoft Calendar** on either kind withdraws it from sync. A queued
+  operation and a scheduled scan both check the current choice before sending.
 - **Only what changed in Frappe is sent.** Each Event remembers what Outlook was last sent or
   last showed, so a push sends just the fields edited in Frappe. Attendees are merged into
   Outlook's own list rather than replacing it, so people invited from Outlook stay invited and
@@ -86,11 +88,16 @@ Worth knowing before you trust it with a real calendar:
   repeating Event pushed from Frappe whose Outlook series is gone; either is
   deleted only if **Delete events missing from Outlook** is ticked in Microsoft Settings (off by
   default, because other records may link to those Events).
-- **Moving an Event to another Microsoft Calendar** deletes it from the old mailbox and creates
-  it in the new one, so its attendees get a cancellation and a new invitation.
-- **Saves never wait on an ordinary create.** A new Event is created in Outlook just after its
-  save commits; only a new Teams meeting is created inside the save, so its join link is on the
-  form straight away (and it is deleted again if that save fails).
+- **Linked meetings stay on the original Microsoft Calendar.** A move is refused even when
+  changing the sync or Teams tickbox in the same save. To opt out, keep the original calendar
+  selected and untick sync. A new, unlinked Event can still select the owner's calendar.
+- **Ordinary creation waits for the save to commit.** A new Teams meeting can be created
+  during the save to return its link immediately. If adding Teams to a local Event fails,
+  the connector checks that the original Event was restored before cancelling the new
+  invitation. After confirmed cancellation the owner can reopen the Event and try again.
+  If the outcome is uncertain, check the original mailbox with an administrator before
+  retrying. Updates to existing appointments use a conditional PATCH and never cancel or
+  recreate the original meeting. See [calendar safety and recovery](calendar-safety.md#when-a-teams-save-rolls-back).
 - **Concurrency and throttling.** Each calendar syncs under a file lock, so a slow run is never
   overlapped by the next cron. A `429` is retried once after a short `Retry-After`; longer
   backoffs are left to the next scheduled run. A `410` (expired delta token) restarts a full

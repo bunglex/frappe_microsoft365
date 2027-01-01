@@ -93,12 +93,13 @@ class TestImportedEditing(SyncTestCase):
         self.assertEqual(self.event.location, "New location")
 
     def test_patch_sends_only_changed_subject(self):
+        self.enterContext(patch.object(frappe.db, "commit"))
         self._rename("Local title")
 
         with patch.object(
             graph,
             "graph_request",
-            side_effect=[self.remote, {}],
+            side_effect=[self.remote, {"id": self.ms_id, "subject": "Local title"}],
         ) as request:
             self.assertTrue(
                 sync._patch_imported_event(
@@ -261,7 +262,7 @@ class TestImportedEditing(SyncTestCase):
         with (
             patch.object(
                 graph, "graph_request",
-                side_effect=[self.remote, {}],
+                side_effect=[self.remote, {"id": self.ms_id, "subject": "Scheduled update"}],
             ) as request,
             patch.object(frappe.db, "commit"),
         ):
@@ -307,7 +308,7 @@ class TestImportedEditing(SyncTestCase):
         with (
             patch.object(
                 graph, "graph_request",
-                side_effect=[self.remote, {}],
+                side_effect=[self.remote, {"id": self.ms_id, "subject": "Retry this update"}],
             ),
             patch.object(frappe.db, "commit"),
         ):
@@ -472,13 +473,14 @@ class TestImportedEditing(SyncTestCase):
         self.assertTrue(self.event.custom_microsoft_pending_changes)
 
     def test_independent_remote_location_change_is_preserved(self):
+        self.enterContext(patch.object(frappe.db, "commit"))
         self._rename("Local title")
 
         remote = dict(self.remote)
         remote["location"] = {"displayName": "New Outlook location"}
 
         with patch.object(
-            graph, "graph_request", side_effect=[remote, {}]
+            graph, "graph_request", side_effect=[remote, {"id": self.ms_id, "subject": "Local title"}]
         ) as request:
             self.assertTrue(
                 sync._patch_imported_event(
@@ -543,7 +545,7 @@ class TestImportedEditing(SyncTestCase):
     def test_missing_baseline_blocks_unsafe_patch(self):
         self._rename("Local title")
 
-        self.event.custom_microsoft_pending_base = None
+        self.event.db_set("custom_microsoft_pending_base", None)
 
         with patch.object(
             graph, "graph_request", return_value=self.remote
@@ -641,6 +643,7 @@ class TestImportedEditing(SyncTestCase):
         )
 
     def test_resolution_keep_frappe(self):
+        self.enterContext(patch.object(frappe.db, "commit"))
         self._rename("Local title")
 
         remote = dict(self.remote, subject="Outlook title")
@@ -671,7 +674,7 @@ class TestImportedEditing(SyncTestCase):
         )
 
         with patch.object(
-            graph, "graph_request", side_effect=[remote, {}]
+            graph, "graph_request", side_effect=[remote, {"id": self.ms_id, "subject": "Local title"}]
         ) as request:
             self.assertTrue(
                 sync._patch_imported_event(self.calendar, self.event)

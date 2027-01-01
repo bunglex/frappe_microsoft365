@@ -52,6 +52,8 @@ microsoft365_upgrade_checks = {
 
 doc_events = {
 	"Event": {
+		"before_insert": "frappe_microsoft365.microsoft_calendar_sync.validate_teams_draft",
+		"before_validate": "frappe_microsoft365.microsoft_calendar_sync.guard_event_binding",
 		"validate": "frappe_microsoft365.microsoft_calendar_sync.event_validate",
 		"on_update": "frappe_microsoft365.microsoft_calendar_sync.event_on_update",
 		"on_trash": "frappe_microsoft365.microsoft_calendar_sync.event_on_trash",
